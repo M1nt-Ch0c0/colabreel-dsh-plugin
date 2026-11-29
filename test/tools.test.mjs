@@ -4,7 +4,7 @@ import { getBridgeBus, getSessionTurnEpochs } from '../lib/shared.mjs'
 import { STUDIO_TOOLS } from '../lib/tool-schemas.mjs'
 import { apply, inject } from '../lib/tools.mjs'
 
-test('the preset registers and executes Studio tools with only the tools service', async (t) => {
+test('the scoped tool plugin registers and executes Studio tools with only the tools service', async (t) => {
   const registered = new Map()
   const calls = []
   const signal = new AbortController().signal

@@ -1,7 +1,7 @@
 {
   "name": "colabreel-dsh-plugin",
   "version": "1.0.0",
-  "description": "DeepSeek Harness bridge plugin for ColabReel: connects Desktop & Web DSH instances over reverse WebSocket, adds the `colabreel` agent preset, Creative Studio tools, and H3/image prompt skills.",
+  "description": "DeepSeek Harness bridge plugin for ColabReel: connects Desktop & Web DSH instances over reverse WebSocket, adds Creative Studio context, tools and H3/image prompt skills to bridge-created sessions in the host's chosen mode.",
   "license": "MIT",
   "type": "module",
   "keywords": [
