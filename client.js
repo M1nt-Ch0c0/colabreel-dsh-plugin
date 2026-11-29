@@ -26,6 +26,22 @@
         }
       }
 
+      async function requestBridge(action, fields) {
+        const options = fields === undefined ? {} : {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(fields),
+        }
+        const response = await fetch(apiUrl('/colabreel/api/' + action), options)
+        const data = await response.json().catch(() => null)
+        if (response.ok && data?.ok === true) return data
+        if (typeof data?.error === 'string' && data.error) throw new Error(data.error)
+        if (response.status === 404) {
+          throw new Error('DSH 未加载 ColabReel 插件接口（HTTP 404）。请退出并重新打开桌面应用，或重启 dsh web。')
+        }
+        throw new Error(`DSH 插件接口响应异常（HTTP ${response.status}），请刷新后重试。`)
+      }
+
       const CSS = `
 .cr-dsh-card {
   display: flex;
@@ -139,18 +155,20 @@
         const [hostInfo, setHostInfo] = useState(null)
         const [busy, setBusy] = useState(false)
         const [notice, setNotice] = useState(null)
+        const [statusError, setStatusError] = useState('')
 
         const loadStatus = useCallback(async (syncInputs = false) => {
           try {
-            const res = await fetch(apiUrl('/colabreel/api/status'))
-            if (!res.ok) return
-            const data = await res.json()
+            const data = await requestBridge('status')
             if (data?.bridge) {
               setSnapshot(data.bridge)
               if (syncInputs) setBackendUrl(data.bridge.backendUrl || 'http://127.0.0.1:8787')
             }
             if (data?.host) setHostInfo(data.host)
-          } catch { /* ignore */ }
+            setStatusError('')
+          } catch (err) {
+            setStatusError(String(err?.message || err))
+          }
         }, [])
 
         useEffect(() => {
@@ -164,18 +182,9 @@
           setBusy(true)
           setNotice(null)
           try {
-            const res = await fetch(apiUrl('/colabreel/api/config'), {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ backendUrl, bridgeToken }),
-            })
-            const data = await res.json()
-            if (!res.ok || !data.ok) {
-              setNotice({ kind: 'err', text: data?.error || '保存失败' })
-            } else {
-              setSnapshot(data.bridge)
-              setNotice({ kind: 'ok', text: '配置已保存，正在建立桥接连接' })
-            }
+            const data = await requestBridge('config', { backendUrl, bridgeToken })
+            setSnapshot(data.bridge)
+            setNotice({ kind: 'ok', text: '配置已保存，正在建立桥接连接' })
           } catch (err) {
             setNotice({ kind: 'err', text: String(err?.message || err) })
           } finally {
@@ -187,15 +196,8 @@
           setBusy(true)
           setNotice(null)
           try {
-            const res = await fetch(apiUrl('/colabreel/api/test'), {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ backendUrl, bridgeToken }),
-            })
-            const data = await res.json()
-            setNotice(data?.ok
-              ? { kind: 'ok', text: '连接测试通过：后端可达且配对码有效' }
-              : { kind: 'err', text: data?.error || '测试失败' })
+            await requestBridge('test', { backendUrl, bridgeToken })
+            setNotice({ kind: 'ok', text: '连接测试通过，后端可达且配对码有效' })
           } catch (err) {
             setNotice({ kind: 'err', text: String(err?.message || err) })
           } finally {
@@ -204,7 +206,7 @@
         }
 
         const state = snapshot?.state || 'unconfigured'
-        const [label, dot] = STATE_LABELS[state] || [state, '']
+        const [label, dot] = statusError ? ['接口不可用', 'bad'] : STATE_LABELS[state] || [state, '']
 
         return h('form', { className: 'cr-dsh-card', onSubmit: save },
           h('style', null, CSS),
@@ -251,6 +253,7 @@
             `当前宿主：${hostInfo.profile === 'desktop' ? '桌面端' : '网页端'} ${hostInfo.version || ''} · 默认模型：${hostInfo.defaultModel ? `${hostInfo.defaultModel.provider}/${hostInfo.defaultModel.model}` : '未选择'}`
           ),
           snapshot?.lastError && h('p', { className: 'cr-dsh-msg err' }, snapshot.lastError),
+          statusError && statusError !== notice?.text && h('p', { className: 'cr-dsh-msg err' }, statusError),
           notice && h('p', { className: `cr-dsh-msg ${notice.kind}` }, notice.text),
           h('div', { className: 'cr-dsh-row' },
             h('button', { type: 'submit', className: 'cr-dsh-btn primary', disabled: busy }, busy ? '处理中…' : '保存并连接'),
