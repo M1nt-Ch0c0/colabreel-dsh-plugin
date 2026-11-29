@@ -194,10 +194,11 @@ function makeFakeCtx() {
   return {
     root: {
       get: (k) => services.get(k),
-      on: (ev, fn) => {
-        if (ev === 'session/event') listeners.add(fn)
-        return () => listeners.delete(fn)
-      },
+      on: () => { throw new Error('Root event subscription is unavailable from a plugin activation') },
+    },
+    on: (ev, fn) => {
+      if (ev === 'session/event') listeners.add(fn)
+      return () => listeners.delete(fn)
     },
   }
 }
@@ -222,7 +223,11 @@ test('desktop startup reconnects using the pairing saved in its profile home', {
   ctx.root.get('profileContext').home = home
   ctx.inject = () => {}
   let dispose
-  ctx.on = (event, handler) => { if (event === 'dispose') dispose = handler }
+  const subscribe = ctx.on
+  ctx.on = (event, handler) => {
+    if (event === 'dispose') dispose = handler
+    return subscribe(event, handler)
+  }
   try {
     const backendUrl = await server.listen()
     writeStoredConfig({ backendUrl, bridgeToken: 'saved-token' }, home)
