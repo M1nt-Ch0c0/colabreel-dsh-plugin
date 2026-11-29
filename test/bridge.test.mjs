@@ -136,34 +136,58 @@ function startMockColabServer(expectedToken) {
   }
 }
 
-function makeFakeCtx() {
-  const listeners = new Set()
+function makeFakeCtx(home) {
+  const listeners = new Map()
+  const agents = new Map()
+  const emit = async (name, ...args) => {
+    for (const fn of listeners.get(name) || []) await fn(...args)
+  }
   let selected = { provider: 'openai', model: 'gpt-4o' }
-  const fakeAgent = {
-    id: 'run_1',
-    status: 'idle',
-    model: {
-      current: () => selected,
-      select: (next) => { selected = { ...next } },
-    },
-    whenIdle: () => Promise.resolve(),
-    cancel: () => {},
+  function newAgent(id, preset, createdAt = Date.now()) {
+    const tools = new Map()
+    const contexts = new Map()
+    const skills = new Map()
+    const scope = {
+      tools: { register(tool) { assert.ok(!tools.has(tool.name)); tools.set(tool.name, tool) } },
+      systemPrompt: { context(entry) { contexts.set(entry.name, entry) } },
+      skills: { register(skill) { skills.set(skill.name, skill) } },
+    }
+    const agent = {
+      id, preset, tools, contexts, skills, status: 'idle',
+      session: { header: { id, createdAt, agentPreset: preset } },
+      ctx: { plugin(plugin, config) {
+        plugin.apply(scope, config)
+        return { dispose() { tools.clear(); contexts.clear(); skills.clear() } }
+      } },
+      model: { current: () => selected, select: next => { selected = { ...next } } },
+      whenIdle: () => Promise.resolve(), cancel() {},
+    }
+    agents.set(id, agent)
+    return agent
   }
   const services = new Map([
-    ['profileContext', { name: 'desktop' }],
+    ['profileContext', { name: 'desktop', home }],
+    ['agentPresets', {
+      defaultId: 'standard', list: async () => [{ id: 'standard' }, { id: 'minimal' }],
+      presetForSession: session => session.header.agentPreset,
+    }],
     ['sessionController', {
       modelCatalog: async () => ({
         default: selected,
         routableProviders: ['openai'],
         groups: [{ id: 'openai', name: 'OpenAI', models: [{ id: 'gpt-4o', name: 'GPT-4o' }, { id: 'o3', name: 'o3' }] }],
       }),
-      resolveAgent: async () => ({ agent: fakeAgent }),
-      create: async () => ({ ok: true }),
-      prompt: async () => {
-        for (const fn of listeners) {
-          fn({ id: 'run_1' }, { type: 'assistant/message', data: { message: { content: '已完成分镜调整。', usage: { cacheReadTokens: 8, inputTokens: 4 } } } })
-          fn({ id: 'run_1' }, { type: 'turn/end', data: { reason: { kind: 'stop' } } })
-        }
+      resolveAgent: async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } },
+      create: async ({ sessionId, agentPreset }) => {
+        const agent = newAgent(sessionId, agentPreset ?? services.get('agentPresets').defaultId)
+        await emit('agent/created', { agent, source: 'startup' })
+        return { sessionId, agentPreset: agent.preset }
+      },
+      prompt: async ({ sessionId }) => {
+        await emit('session/event', { id: sessionId }, { type: 'assistant/message', data: { message: {
+          content: '已完成分镜调整。', usage: { cacheReadTokens: 8, inputTokens: 4 },
+        } } })
+        await emit('session/event', { id: sessionId }, { type: 'turn/end', data: { reason: { kind: 'stop' } } })
         return { ok: true }
       },
     }],
@@ -186,8 +210,8 @@ function makeFakeCtx() {
       execute: async () => ({ kind: 'success', text: '上下文已压缩' }),
     }],
     ['agents', {
-      list: () => [fakeAgent],
-      get: (id) => (id === 'run_1' ? fakeAgent : null),
+      list: () => [...agents.values()],
+      get: id => agents.get(id),
     }],
   ])
 
@@ -196,9 +220,11 @@ function makeFakeCtx() {
       get: (k) => services.get(k),
       on: () => { throw new Error('Root event subscription is unavailable from a plugin activation') },
     },
+    emit, newAgent,
     on: (ev, fn) => {
-      if (ev === 'session/event') listeners.add(fn)
-      return () => listeners.delete(fn)
+      if (!listeners.has(ev)) listeners.set(ev, new Set())
+      listeners.get(ev).add(fn)
+      return () => listeners.get(ev).delete(fn)
     },
   }
 }
@@ -219,15 +245,10 @@ test('config helpers normalize URL and persist with 0600 permissions', () => {
 test('desktop startup reconnects using the pairing saved in its profile home', { timeout: 5000 }, async () => {
   const home = mkdtempSync(join(tmpdir(), 'cr-desktop-home-'))
   const server = startMockColabServer('saved-token')
-  const ctx = makeFakeCtx()
-  ctx.root.get('profileContext').home = home
+  const ctx = makeFakeCtx(home)
   ctx.inject = () => {}
   let dispose
-  const subscribe = ctx.on
-  ctx.on = (event, handler) => {
-    if (event === 'dispose') dispose = handler
-    return subscribe(event, handler)
-  }
+  ctx.effect = setup => { dispose = setup() }
   try {
     const backendUrl = await server.listen()
     writeStoredConfig({ backendUrl, bridgeToken: 'saved-token' }, home)
@@ -236,16 +257,18 @@ test('desktop startup reconnects using the pairing saved in its profile home', {
     assert.equal(getBridgeBus().activeClient.snapshot().configPath, join(home, 'colabreel-bridge.json'))
     assert.equal((await hello).host_profile, 'desktop')
   } finally {
-    dispose?.()
+    await dispose?.()
     await server.close()
     rmSync(home, { recursive: true, force: true })
   }
 })
 
-test('reverse WebSocket bridge handles handshake, status/commands, model select, turn, llm, and studio RPC', async () => {
+test('reverse WebSocket bridge handles handshake, status/commands, model select, turn, llm, and studio RPC', { timeout: 8000 }, async t => {
   const srv = startMockColabServer('secret-token')
   const baseUrl = await srv.listen()
-  const ctx = makeFakeCtx()
+  const home = mkdtempSync(join(tmpdir(), 'cr-bridge-test-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeFakeCtx(home)
   const handlers = createHandlers(ctx, {})
   const client = new ColabReelBridgeClient(handlers, {
     pluginConfig: { backendUrl: baseUrl, bridgeToken: 'secret-token' },
@@ -257,6 +280,7 @@ test('reverse WebSocket bridge handles handshake, status/commands, model select,
     const { hello, conn } = await readyPromise
     assert.equal(hello.host_profile, 'desktop')
     assert.equal(hello.web_url, null)
+    assert.equal(hello.status.preset, 'standard')
     assert.ok(hello.status.commands.some((c) => c.name === 'compact'))
 
     // 1. status RPC
@@ -313,7 +337,92 @@ test('reverse WebSocket bridge handles handshake, status/commands, model select,
     assert.equal(bad.ok, false)
   } finally {
     client.dispose()
-    handlers.dispose()
+    await handlers.dispose()
     await srv.close()
   }
+})
+
+test('bridge origin follows one session across modes, reload and resume', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-session-scope-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeFakeCtx(home)
+  const controller = ctx.root.get('sessionController')
+  const presets = ctx.root.get('agentPresets')
+  presets.defaultId = 'minimal'
+  const first = createHandlers(ctx)
+  const [bridge, explicit] = await Promise.all([
+    first.sessions.resolve(controller, 'studio-a', 'colabreel'), // Older Studio sends the retired preset.
+    first.sessions.resolve(controller, 'studio-b', 'standard'),
+    controller.create({ sessionId: 'native', agentPreset: 'minimal' }),
+  ])
+  const native = ctx.root.get('agents').get('native')
+  assert.equal(bridge.agent.preset, 'minimal')
+  assert.equal(explicit.agent.preset, 'standard')
+  for (const { agent } of [bridge, explicit]) {
+    assert.ok(agent.tools.has('studio_read_context'))
+    assert.equal(agent.contexts.get('colabreel:studio').required, true)
+    assert.deepEqual([...agent.skills.keys()].sort(), ['h3-prompt-writing', 'image-prompt-writing'])
+  }
+  assert.equal((await first.sessions.resolve(controller, 'studio-a')).state, 'reused')
+  assert.equal((await first.sessions.resolve(controller, 'native')).error.code, 'invalid_argument')
+  assert.equal(native.tools.size + native.contexts.size + native.skills.size, 0)
+
+  const header = bridge.agent.session.header
+  await first.dispose()
+  assert.equal(bridge.agent.tools.size, 0)
+  const next = createHandlers(ctx)
+  t.after(() => next.dispose())
+  const resumed = ctx.newAgent(header.id, 'minimal', header.createdAt)
+  await ctx.emit('agent/created', { agent: resumed, source: 'resume' })
+  assert.ok(resumed.tools.has('studio_read_context'))
+  const fork = ctx.newAgent('native-fork', 'minimal', header.createdAt)
+  await ctx.emit('agent/created', { agent: fork, source: 'startup' })
+  assert.equal(fork.tools.size, 0)
+  const reusedId = ctx.newAgent(header.id, 'minimal', header.createdAt + 1)
+  await ctx.emit('agent/created', { agent: reusedId, source: 'startup' })
+  assert.equal(reusedId.tools.size, 0)
+})
+
+test('a cold legacy Studio transcript migrates in place while a native legacy chat stays independent', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-bridge-upgrade-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeFakeCtx(home)
+  const presets = ctx.root.get('agentPresets')
+  const controller = ctx.root.get('sessionController')
+  const legacy = ctx.newAgent('wr_previous_run', 'colabreel')
+  const history = ['existing work']
+  legacy.session.append = (kind, data) => {
+    assert.equal(kind, 'agent-preset/selected')
+    legacy.preset = data.agentPreset
+    history.push(data)
+  }
+  presets.presetForSession = session => ctx.root.get('agents').get(session.header.id).preset
+  presets.mount = async (_ctx, preset) => ({ id: preset ?? presets.defaultId })
+  const get = ctx.root.get
+  ctx.root.get = name => name === 'sessionQuery'
+    ? { inspectSession: async (id, read) => read(get('agents').get(id).session) } : get(name)
+  const resolve = controller.resolveAgent
+  controller.resolveAgent = async id => id === legacy.id && legacy.preset === 'colabreel'
+    ? { error: { code: 'gateway/internal', message: 'Recorded preset unavailable' } } : resolve(id)
+  get('agents').resume = async ({ resumeSessionId, setup }) => {
+    assert.equal(resumeSessionId, legacy.id)
+    await setup(legacy.ctx, legacy)
+    await ctx.emit('agent/created', { agent: legacy, source: 'resume' })
+    return { agent: legacy }
+  }
+  const handlers = createHandlers(ctx)
+  t.after(() => handlers.dispose())
+  const migrated = await handlers.sessions.resolve(controller, legacy.id)
+  assert.equal(migrated.state, 'reused')
+  assert.equal(migrated.agent.preset, 'standard')
+  assert.deepEqual(history, ['existing work', { agentPreset: 'standard' }])
+  assert.ok(legacy.tools.has('studio_read_context'))
+
+  const native = ctx.newAgent('session-from-dsh', 'colabreel')
+  assert.equal((await handlers.sessions.resolve(controller, native.id)).error.code, 'invalid_argument')
+  assert.equal(await handlers.sessions.canForget(native.id), false)
+  assert.equal(native.contexts.size, 0)
+  assert.equal(native.tools.size, 0)
+  const bundle = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  assert.doesNotMatch(bundle, /dsh-agent-preset|colabreel-dsh-plugin\/tools/)
 })
