@@ -8,6 +8,8 @@ import test from 'node:test'
 import { ColabReelBridgeClient } from '../lib/bridge-client.mjs'
 import { buildBridgeWsUrl, readStoredConfig, writeStoredConfig } from '../lib/config.mjs'
 import { createHandlers } from '../lib/handlers.mjs'
+import { apply } from '../lib/index.mjs'
+import { getBridgeBus } from '../lib/shared.mjs'
 
 function makeWsFrame(text) {
   const payload = Buffer.from(text, 'utf8')
@@ -192,10 +194,11 @@ function makeFakeCtx() {
   return {
     root: {
       get: (k) => services.get(k),
-      on: (ev, fn) => {
-        if (ev === 'session/event') listeners.add(fn)
-        return () => listeners.delete(fn)
-      },
+      on: () => { throw new Error('Root event subscription is unavailable from a plugin activation') },
+    },
+    on: (ev, fn) => {
+      if (ev === 'session/event') listeners.add(fn)
+      return () => listeners.delete(fn)
     },
   }
 }
@@ -210,6 +213,32 @@ test('config helpers normalize URL and persist with 0600 permissions', () => {
     assert.ok(readFileSync(join(dir, 'colabreel-bridge.json'), 'utf8').includes('tok-123'))
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('desktop startup reconnects using the pairing saved in its profile home', { timeout: 5000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-desktop-home-'))
+  const server = startMockColabServer('saved-token')
+  const ctx = makeFakeCtx()
+  ctx.root.get('profileContext').home = home
+  ctx.inject = () => {}
+  let dispose
+  const subscribe = ctx.on
+  ctx.on = (event, handler) => {
+    if (event === 'dispose') dispose = handler
+    return subscribe(event, handler)
+  }
+  try {
+    const backendUrl = await server.listen()
+    writeStoredConfig({ backendUrl, bridgeToken: 'saved-token' }, home)
+    const hello = new Promise(resolve => server.setOnHello(resolve))
+    await apply(ctx)
+    assert.equal(getBridgeBus().activeClient.snapshot().configPath, join(home, 'colabreel-bridge.json'))
+    assert.equal((await hello).host_profile, 'desktop')
+  } finally {
+    dispose?.()
+    await server.close()
+    rmSync(home, { recursive: true, force: true })
   }
 })
 

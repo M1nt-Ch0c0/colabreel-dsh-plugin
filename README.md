@@ -28,6 +28,12 @@ Alternatively, set environment variables or configure in `$DSH_HOME/colabreel-br
 - `COLABREEL_BACKEND_URL` (e.g. `http://127.0.0.1:8787`)
 - `COLABREEL_BRIDGE_TOKEN`
 
+### Verifying the connection
+
+In ColabReel, open **Settings → 助手端连接与模型** and click **刷新状态**. A paired host appears as **已连接 · 桌面端** or **已连接 · 网页端**.
+
+A profile that was running during installation can show the settings panel before it loads the plugin's API routes. If **Save & Connect** or **Test Connection** reports HTTP 404 or `Unexpected end of JSON input`, quit and reopen DeepSeek Harness Desktop, or restart the running `dsh web` process. Then open the plugin settings and retry.
+
 ## Provided Components
 
 - **Preset (`colabreel`)**: Registers ColabReel's video/image creative partner persona, workflow/composer Studio tools, `studio_shot_timing`, skills (`h3-prompt-writing`, `image-prompt-writing`), and compaction.
