@@ -112,8 +112,7 @@ function startMockColabServer(expectedToken) {
             conn.close(4401)
             continue
           }
-          conn.send({ type: 'hello_ack', ok: true })
-          onHello?.(msg, conn)
+          onHello?.({ hello: msg, conn })
           continue
         }
         if (conn.waiters.length > 0) conn.waiters.shift()(msg)
@@ -128,7 +127,7 @@ function startMockColabServer(expectedToken) {
       await new Promise((r) => server.listen(0, '127.0.0.1', r))
       return `http://127.0.0.1:${server.address().port}`
     },
-    setOnHello(fn) { onHello = fn },
+    nextHello() { return new Promise(resolve => { onHello = resolve }) },
     async close() {
       for (const s of sockets) s.destroy()
       await new Promise((r) => server.close(r))
@@ -136,9 +135,17 @@ function startMockColabServer(expectedToken) {
   }
 }
 
-function makeFakeCtx(home) {
+async function acknowledgeHost(conn) {
+  conn.send({ type: 'hello_ack', ok: true })
+  // The pong confirms the host has processed the preceding handshake frame.
+  conn.send({ type: 'ping', ts: 1 })
+  assert.deepEqual(await conn.nextMessage(), { type: 'pong', ts: 1 })
+}
+
+function makeFakeCtx(home, webServer) {
   const listeners = new Map()
   const agents = new Map()
+  const disposers = []
   const emit = async (name, ...args) => {
     for (const fn of listeners.get(name) || []) await fn(...args)
   }
@@ -166,6 +173,7 @@ function makeFakeCtx(home) {
     return agent
   }
   const services = new Map([
+    ['webServer', webServer],
     ['profileContext', { name: 'desktop', home }],
     ['agentPresets', {
       defaultId: 'standard', list: async () => [{ id: 'standard' }, { id: 'minimal' }],
@@ -221,6 +229,11 @@ function makeFakeCtx(home) {
       on: () => { throw new Error('Root event subscription is unavailable from a plugin activation') },
     },
     emit, newAgent,
+    inject() {},
+    effect(setup) { disposers.push(setup()) },
+    async dispose() {
+      for (const dispose of disposers.splice(0).reverse()) await dispose()
+    },
     on: (ev, fn) => {
       if (!listeners.has(ev)) listeners.set(ev, new Set())
       listeners.get(ev).add(fn)
@@ -242,22 +255,85 @@ test('config helpers normalize URL and persist with 0600 permissions', () => {
   }
 })
 
-test('desktop startup reconnects using the pairing saved in its profile home', { timeout: 5000 }, async () => {
+test('desktop bridges use the saved profile pairing and hand over tools after hello_ack', { timeout: 5000 }, async () => {
   const home = mkdtempSync(join(tmpdir(), 'cr-desktop-home-'))
   const server = startMockColabServer('saved-token')
   const ctx = makeFakeCtx(home)
-  ctx.inject = () => {}
-  let dispose
-  ctx.effect = setup => { dispose = setup() }
+  const replacement = makeFakeCtx(home)
+  const bus = getBridgeBus()
   try {
     const backendUrl = await server.listen()
     writeStoredConfig({ backendUrl, bridgeToken: 'saved-token' }, home)
-    const hello = new Promise(resolve => server.setOnHello(resolve))
+    const incoming = server.nextHello()
     await apply(ctx)
-    assert.equal(getBridgeBus().activeClient.snapshot().configPath, join(home, 'colabreel-bridge.json'))
-    assert.equal((await hello).host_profile, 'desktop')
+    const { hello, conn } = await incoming
+    assert.equal(hello.host_profile, 'desktop')
+    assert.ok(bus.activeClient === null, 'the initial handshake is still pending')
+    await acknowledgeHost(conn)
+    const firstClient = bus.activeClient
+    assert.equal(firstClient.snapshot().configPath, join(home, 'colabreel-bridge.json'))
+
+    const nextHello = server.nextHello()
+    await apply(replacement)
+    const next = await nextHello
+    assert.ok(bus.activeClient === firstClient, 'the paired client serves tools during handoff')
+    await acknowledgeHost(next.conn)
+    const nextClient = bus.activeClient
+    assert.ok(nextClient?.connected && nextClient !== firstClient)
+    await ctx.dispose()
+    assert.ok(bus.activeClient === nextClient, 'unloading the first client preserves its replacement')
   } finally {
-    await dispose?.()
+    await replacement.dispose()
+    await ctx.dispose()
+    await server.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+  assert.ok(bus.activeClient === null, 'unloading the active client releases the bus')
+})
+
+test('first Studio tool uses the paired socket after a second activation fails', { timeout: 5000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-overlapping-bridge-'))
+  const routes = new Set()
+  const webServer = {
+    register({ path }) {
+      if (routes.has(path)) throw new Error(`duplicate route: ${path}`)
+      routes.add(path)
+      return () => routes.delete(path)
+    },
+  }
+  const live = makeFakeCtx(home, webServer)
+  const second = makeFakeCtx(home, webServer)
+  const server = startMockColabServer('paired')
+  try {
+    const backendUrl = await server.listen()
+    writeStoredConfig({ backendUrl, bridgeToken: 'paired' }, home)
+    const incoming = server.nextHello()
+    await apply(live)
+    const { conn } = await incoming
+    await acknowledgeHost(conn)
+    await assert.rejects(apply(second), { message: 'duplicate route: /colabreel/api/status' })
+
+    let toolResult
+    live.root.get('sessionController').prompt = async ({ sessionId }) => {
+      const agent = live.root.get('agents').get(sessionId)
+      toolResult = await agent.tools.get('studio_read_context').execute({}, { agent })
+      return { ok: true }
+    }
+    conn.send({ type: 'request', req_id: 'first', op: 'turn', payload: { session_id: 'studio-new', message: 'Read the Studio context' } })
+    assert.equal((await conn.nextMessage()).event.state, 'new')
+    const rpc = await conn.nextMessage()
+    assert.equal(rpc.type, 'rpc_to_studio')
+    assert.equal(rpc.path, '/tool')
+    assert.deepEqual(rpc.body, { name: 'studio_read_context', args: {}, session_id: 'studio-new', turn_epoch: 0 })
+    conn.send({ type: 'rpc_from_studio', req_id: rpc.req_id, ok: true, result: { selected_step: 'shot-1' } })
+    assert.equal((await conn.nextMessage()).event.type, 'done')
+    const response = await conn.nextMessage()
+    assert.equal(response.req_id, 'first')
+    assert.equal(response.ok, true)
+    assert.deepEqual(JSON.parse(toolResult), { selected_step: 'shot-1' })
+  } finally {
+    await second.dispose()
+    await live.dispose()
     await server.close()
     rmSync(home, { recursive: true, force: true })
   }
@@ -275,9 +351,10 @@ test('reverse WebSocket bridge handles handshake, status/commands, model select,
   })
 
   try {
-    const readyPromise = new Promise((resolve) => srv.setOnHello((hello, conn) => resolve({ hello, conn })))
+    const readyPromise = srv.nextHello()
     client.start()
     const { hello, conn } = await readyPromise
+    await acknowledgeHost(conn)
     assert.equal(hello.host_profile, 'desktop')
     assert.equal(hello.web_url, null)
     assert.equal(hello.status.preset, 'standard')
