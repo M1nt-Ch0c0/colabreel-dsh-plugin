@@ -37,5 +37,6 @@ A profile that was running during installation can show the settings panel befor
 ## Provided Components
 
 - **Bridge sessions** use the host’s chosen DSH preset. Opening a conversation from ColabReel adds the Studio context, workflow and generation tools, shot timing, and both prompt-writing skills to that session. The plugin records the session identity under `$DSH_HOME/colabreel-sessions/` and restores its tools on resume. Chats opened directly in DSH keep their own tools. For a conversation created with the older ColabReel preset, send its next message from the workbench to migrate its existing history to the host mode.
+- **Prompt writing in chat**: ColabReel sends storyboard, image and H3 requests to the selected native session. Reference images accompany the user message. For a rewrite requested during a conversation, the assistant reads the writing materials, then submits its own text for the proposal card.
 - **Reverse Bridge (`colabreel-bridge`)**: Connects to `ws(s)://<backend>/api/workflows/agent/dsh/bridge` with first-frame token handshake, heartbeat watchdog, exponential-backoff reconnect, multimodal `/llm` completion, streaming turns with absolute deadlines, and Studio tool call tunneling.
 - **Settings UI (`client.js`)**: Zero-dependency settings panel for Desktop & Web DSH.

@@ -229,6 +229,34 @@ function makeFakeCtx(home) {
   }
 }
 
+test('writing prompts and labelled reference images are submitted to the selected native chat', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-writing-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeFakeCtx(home)
+  const sessionId = 'as_' + 'c'.repeat(32)
+  const attachment = { attachmentId: 'ref-1' }
+  const originalGet = ctx.root.get
+  ctx.root.get = key => key === 'attachments' ? { saveImage: async ({ mediaType }) => {
+    assert.equal(mediaType, 'image/png')
+    return attachment
+  } } : originalGet(key)
+  const controller = ctx.root.get('sessionController')
+  const originalPrompt = controller.prompt
+  const seen = []
+  controller.prompt = (request) => { seen.push(request); return originalPrompt(request) }
+  const handlers = createHandlers(ctx)
+  t.after(() => handlers.dispose())
+  const input = { session_id: sessionId, turn_id: 'first', message: '只输出含 scenes 的分镜 JSON。' }
+  await handlers.runTurn(input, () => {})
+  await handlers.runTurn({ ...input, turn_id: 'second', message: '按首帧改写', images: [
+    { label: 'First Frame', data_b64: 'iVBORw0KGgo=' },
+  ] }, () => {})
+  assert.deepEqual(seen.map(r => r.sessionId), [sessionId, sessionId])
+  assert.match(seen[0].content[0].text, /scenes/)
+  assert.deepEqual(seen[1].content, [{ type: 'text', text: '按首帧改写' }, { type: 'text', text: 'First Frame' },
+    { type: 'image', attachment }])
+})
+
 test('config helpers normalize URL and persist with 0600 permissions', () => {
   const dir = mkdtempSync(join(tmpdir(), 'cr-bridge-cfg-'))
   try {

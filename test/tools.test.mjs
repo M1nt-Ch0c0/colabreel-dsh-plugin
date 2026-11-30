@@ -33,3 +33,20 @@ test('the scoped tool plugin registers and executes Studio tools with only the t
     ['/context', { session_id: session }],
   ])
 })
+
+test('a rewrite tool result renders the saved reference image alongside the writing material', async (t) => {
+  const registered = new Map()
+  const attachment = { attachmentId: 'test-image' }
+  const ref = { label: '首帧', data_b64: 'iVBORw0KGgo=' }
+  t.mock.method(getBridgeBus(), 'callStudio', async () => ({ plan_id: 'test-plan', tasks: [], images: [ref] }))
+  apply({ root: { get: name => name === 'attachments' ? { saveImage: async () => attachment } : null },
+    tools: { register: tool => registered.set(tool.name, tool) } })
+  const tool = registered.get('studio_rewrite_prompt')
+  const args = { instruction: '改写首帧' }
+  const value = await tool.execute(args, { agent: { id: 'test' } })
+  assert.ok(!value.includes(ref.data_b64))
+  const [text, label, image] = tool.output.render(args, value)
+  assert.deepEqual(JSON.parse(text.text), { plan_id: 'test-plan', tasks: [] })
+  assert.deepEqual(label, { type: 'text', text: '首帧' })
+  assert.deepEqual(image, { type: 'image', attachment })
+})
