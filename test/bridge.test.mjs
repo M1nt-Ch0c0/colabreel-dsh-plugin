@@ -270,6 +270,48 @@ test('writing prompts and labelled reference images are submitted to the selecte
     { type: 'image', attachment }])
 })
 
+test('a Studio prompt restores its archived host session and reports a rejected step', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-archived-turn-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeFakeCtx(home)
+  const id = 'cr_' + 'c'.repeat(32)
+  const native = ctx.newAgent('native-chat', 'standard')
+  const archived = new Set([native.id])
+  const workspace = {
+    get archivedSessionIds() { return [...archived] },
+    async unarchiveSession(key) { assert.equal(key, id); archived.delete(key) },
+  }
+  const get = ctx.root.get
+  ctx.root.get = key => key === 'workspaceRegistry' ? workspace : get(key)
+  const controller = ctx.root.get('sessionController')
+  const prompt = controller.prompt
+  let rejectStep = false
+  controller.prompt = async request => {
+    if (!archived.has(request.sessionId) && !rejectStep) return prompt(request)
+    await ctx.emit('session/event', { id: request.sessionId }, { type: 'turn/end', data: { reason: { kind: 'blocked' } } })
+    return { accepted: true }
+  }
+  const handlers = createHandlers(ctx)
+  t.after(() => handlers.dispose())
+  const events = []
+  const send = session_id => handlers.runTurn({ session_id, message: 'hello' }, event => events.push(event))
+  await send(id)
+  const original = await controller.resolveAgent(id)
+  archived.add(id)
+  await send(id)
+  assert.deepEqual(events.at(-1), { type: 'done', message: '已完成分镜调整。' })
+  assert.equal((await controller.resolveAgent(id)).agent, original.agent)
+  assert.equal((await send(native.id)).code, 'invalid_argument')
+  assert.deepEqual([...archived], [native.id])
+  rejectStep = true
+  await send(id)
+  assert.equal(events.at(-1).type, 'error')
+  assert.equal(events.at(-1).code, 'turn_blocked')
+  archived.add(id)
+  await handlers.forgetSession({ session_id: id })
+  assert.deepEqual([...archived], [native.id])
+})
+
 test('config helpers normalize URL and persist with 0600 permissions', () => {
   const dir = mkdtempSync(join(tmpdir(), 'cr-bridge-cfg-'))
   try {
