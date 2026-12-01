@@ -21,6 +21,12 @@ test('the scoped tool plugin registers and executes Studio tools with only the t
   assert.deepEqual(inject, ['tools'])
   apply({ tools: { register: (tool) => registered.set(tool.name, tool) } })
   assert.deepEqual([...registered.keys()], [...STUDIO_TOOLS.map((tool) => tool.name), 'studio_shot_timing'])
+  const step = registered.get('studio_edit_workflow').parameters.properties.operations.items.properties.step_id
+  assert.match('extra_script', new RegExp(step.pattern))
+  assert.doesNotMatch('A step label', new RegExp(step.pattern))
+  const key = registered.get('studio_generation').parameters.properties.idempotency_key
+  assert.match('shot-2.v1:retry', new RegExp(key.pattern))
+  assert.doesNotMatch('x'.repeat(97), new RegExp(key.pattern))
   assert.deepEqual(calls, [])
 
   const exec = { agent: { id: session }, signal }
