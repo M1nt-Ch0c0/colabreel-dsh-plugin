@@ -259,15 +259,44 @@ test('writing prompts and labelled reference images are submitted to the selecte
   controller.prompt = (request) => { seen.push(request); return originalPrompt(request) }
   const handlers = createHandlers(ctx)
   t.after(() => handlers.dispose())
-  const input = { session_id: sessionId, turn_id: 'first', message: '只输出含 scenes 的分镜 JSON。' }
+  const input = { session_id: sessionId, turn_id: 'first', message: '只输出含 scenes 的分镜 JSON。', context_note: 'workflow instructions' }
   await handlers.runTurn(input, () => {})
-  await handlers.runTurn({ ...input, turn_id: 'second', message: '按首帧改写', images: [
+  await handlers.runTurn({ ...input, turn_id: 'second', message: '按首帧改写', context_note: 'image instructions', images: [
     { label: 'First Frame', data_b64: 'iVBORw0KGgo=' },
   ] }, () => {})
   assert.deepEqual(seen.map(r => r.sessionId), [sessionId, sessionId])
-  assert.match(seen[0].content[0].text, /scenes/)
-  assert.deepEqual(seen[1].content, [{ type: 'text', text: '按首帧改写' }, { type: 'text', text: 'First Frame' },
+  assert.match(seen[0].content[0].text, /workflow instructions[\s\S]*只输出含 scenes 的分镜 JSON。/)
+  assert.deepEqual(seen[1].content, [{ type: 'text', text: '[当前界面上下文] image instructions\n\n按首帧改写' }, { type: 'text', text: 'First Frame' },
     { type: 'image', attachment }])
+})
+
+test('only the active workbench turn redirects ask_user_question to a chat reply', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-questions-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeFakeCtx(home)
+  const guards = new Set()
+  ctx.on('agent/created', ({ agent }) => {
+    agent.ctx.get = name => name === 'tools' ? { guard(check) {
+      guards.add(check)
+      return () => guards.delete(check)
+    } } : undefined
+  })
+  const handlers = createHandlers(ctx)
+  t.after(() => handlers.dispose())
+  const controller = ctx.root.get('sessionController')
+  const prompt = controller.prompt
+  controller.prompt = async request => {
+    const agent = ctx.root.get('agents').get(request.sessionId)
+    const [check] = guards
+    assert.match(check({ agent, name: 'ask_user_question' }), /最终回复/)
+    assert.equal(check({ agent: {}, name: 'ask_user_question' }), undefined)
+    assert.equal(check({ agent, name: 'studio_read_context' }), undefined)
+    return prompt(request)
+  }
+  const events = []
+  await handlers.runTurn({ session_id: 'workbench-questions', turn_id: 'question', message: 'Prepare the current draft' }, e => events.push(e))
+  assert.equal(events.at(-1).type, 'done')
+  assert.equal(guards.size, 0)
 })
 
 test('a Studio prompt restores its archived host session and reports a rejected step', async t => {
