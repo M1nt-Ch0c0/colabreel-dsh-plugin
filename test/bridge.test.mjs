@@ -602,3 +602,73 @@ test('a cold legacy Studio transcript migrates in place while a native legacy ch
   const bundle = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
   assert.doesNotMatch(bundle, /dsh-agent-preset|colabreel-dsh-plugin\/tools/)
 })
+
+test('callStudio honors custom timeoutMs, sends rpc_cancel on timeout/abort, and inbound cancel aborts llm stream', { timeout: 6000 }, async t => {
+  const srv = startMockColabServer('cancel-token')
+  const baseUrl = await srv.listen()
+  let streamAborted = false
+  let streamStartedResolve
+  const streamStarted = new Promise((resolve) => { streamStartedResolve = resolve })
+
+  const home = mkdtempSync(join(tmpdir(), 'cr-cancel-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const customCtx = makeFakeCtx(home)
+  const origGet = customCtx.root.get
+  customCtx.root.get = (k) => {
+    if (k !== 'llm') return origGet(k)
+    return {
+      ...origGet('llm'),
+      stream: async function* ({ signal }) {
+        streamStartedResolve()
+        await new Promise((resolve) => {
+          if (signal?.aborted) { streamAborted = true; resolve(); return }
+          signal?.addEventListener('abort', () => { streamAborted = true; resolve() }, { once: true })
+        })
+        yield { type: 'finish', reason: { kind: 'error', failure: { message: 'Aborted' } } }
+      },
+    }
+  }
+
+  const handlers = createHandlers(customCtx, {})
+  const client = new ColabReelBridgeClient(handlers, {
+    pluginConfig: { backendUrl: baseUrl, bridgeToken: 'cancel-token' }, dshHome: home,
+  })
+
+  try {
+    const hello = srv.nextHello()
+    client.start()
+    const { conn } = await hello
+    await acknowledgeHost(conn)
+
+    // 1. Custom timeoutMs fires quickly and sends rpc_cancel.
+    const timeoutRpc = client.callStudio('/tool', { name: 'studio_rewrite_prompt' }, undefined, 40)
+    const timedOut = assert.rejects(timeoutRpc, { code: 'turn_timeout' })
+    const rpcReq1 = await conn.nextMessage()
+    assert.equal(rpcReq1.type, 'rpc_to_studio')
+    await timedOut
+    const cancelMsg1 = await conn.nextMessage()
+    assert.deepEqual(cancelMsg1, { type: 'rpc_cancel', req_id: rpcReq1.req_id })
+
+    // 2. AbortSignal abort rejects with AbortError and sends rpc_cancel.
+    const ac = new AbortController()
+    const abortRpc = client.callStudio('/tool', { name: 'studio_rewrite_prompt' }, ac.signal, 5000)
+    const rpcReq2 = await conn.nextMessage()
+    assert.equal(rpcReq2.type, 'rpc_to_studio')
+    ac.abort()
+    await assert.rejects(abortRpc, (err) => err.name === 'AbortError')
+    const cancelMsg2 = await conn.nextMessage()
+    assert.deepEqual(cancelMsg2, { type: 'rpc_cancel', req_id: rpcReq2.req_id })
+
+    // 3. Inbound { type: 'cancel', req_id } aborts in-flight op: 'llm' stream.
+    conn.send({ type: 'request', req_id: 'r-llm-cancel', op: 'llm', payload: { messages: [{ role: 'user', content: 'hi' }] } })
+    await streamStarted
+    conn.send({ type: 'cancel', req_id: 'r-llm-cancel' })
+    const llmResp = await conn.nextMessage()
+    assert.equal(llmResp.req_id, 'r-llm-cancel')
+    assert.equal(streamAborted, true)
+  } finally {
+    client.dispose()
+    await handlers.dispose()
+    await srv.close()
+  }
+})
