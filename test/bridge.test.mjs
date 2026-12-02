@@ -229,6 +229,11 @@ function makeFakeCtx(home, webServer) {
       on: () => { throw new Error('Root event subscription is unavailable from a plugin activation') },
     },
     emit, newAgent,
+    ask(request) {
+      const handlers = [...(listeners.get('user-questions/request') || [])]
+      const next = () => handlers.length ? handlers.shift()(request, next) : Promise.resolve('native')
+      return next()
+    },
     inject() {},
     effect(setup) { disposers.push(setup()) },
     async dispose() {
@@ -336,6 +341,14 @@ test('a Studio prompt restores its archived host session and reports a rejected 
   await send(id)
   assert.equal(events.at(-1).type, 'error')
   assert.equal(events.at(-1).code, 'turn_blocked')
+  await handlers.runTurn({ session_id: id, message: 'hello', interactive_questions: true }, event => events.push(event))
+  assert.equal(events.at(-1).code, 'session_blocked')
+  const unarchive = workspace.unarchiveSession
+  workspace.unarchiveSession = async () => { throw new Error('archived by workspace') }
+  archived.add(id)
+  const locked = await handlers.runTurn({ session_id: id, message: 'hello', interactive_questions: true }, event => events.push(event))
+  assert.equal(locked.code, 'session_archived')
+  workspace.unarchiveSession = unarchive
   archived.add(id)
   await handlers.forgetSession({ session_id: id })
   assert.deepEqual([...archived], [native.id])
@@ -508,6 +521,14 @@ test('reverse WebSocket bridge handles handshake, status/commands, model select,
     const rpcRes = await rpcPromise
     assert.deepEqual(rpcRes, { topic: '夜景短片' })
 
+    // Question answers use a separate RPC while a turn stream may still be open.
+    conn.send({ type: 'request', req_id: 'r-answer', op: 'answer_question', payload: {
+      session_id: 'run_1', turn_id: 'old-turn', request_id: 'expired', answers: [],
+    } })
+    const answerResp = await conn.nextMessage()
+    assert.equal(answerResp.req_id, 'r-answer')
+    assert.equal(answerResp.code, 'question_expired')
+
     // 7. Reject wrong token probe cleanly
     const bad = await client.testConnection({ backendUrl: baseUrl, bridgeToken: 'wrong' })
     assert.equal(bad.ok, false)
@@ -601,4 +622,123 @@ test('a cold legacy Studio transcript migrates in place while a native legacy ch
   assert.equal(native.tools.size, 0)
   const bundle = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
   assert.doesNotMatch(bundle, /dsh-agent-preset|colabreel-dsh-plugin\/tools/)
+})
+
+test('callStudio honors custom timeoutMs, sends rpc_cancel on timeout/abort, and inbound cancel aborts llm stream', { timeout: 6000 }, async t => {
+  const srv = startMockColabServer('cancel-token')
+  const baseUrl = await srv.listen()
+  let streamAborted = false
+  let streamStartedResolve
+  const streamStarted = new Promise((resolve) => { streamStartedResolve = resolve })
+
+  const home = mkdtempSync(join(tmpdir(), 'cr-cancel-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const customCtx = makeFakeCtx(home)
+  const origGet = customCtx.root.get
+  customCtx.root.get = (k) => {
+    if (k !== 'llm') return origGet(k)
+    return {
+      ...origGet('llm'),
+      stream: async function* ({ signal }) {
+        streamStartedResolve()
+        await new Promise((resolve) => {
+          if (signal?.aborted) { streamAborted = true; resolve(); return }
+          signal?.addEventListener('abort', () => { streamAborted = true; resolve() }, { once: true })
+        })
+        yield { type: 'finish', reason: { kind: 'error', failure: { message: 'Aborted' } } }
+      },
+    }
+  }
+
+  const handlers = createHandlers(customCtx, {})
+  const client = new ColabReelBridgeClient(handlers, {
+    pluginConfig: { backendUrl: baseUrl, bridgeToken: 'cancel-token' }, dshHome: home,
+  })
+
+  try {
+    const hello = srv.nextHello()
+    client.start()
+    const { conn } = await hello
+    await acknowledgeHost(conn)
+
+    // 1. Custom timeoutMs fires quickly and sends rpc_cancel.
+    const timeoutRpc = client.callStudio('/tool', { name: 'studio_rewrite_prompt' }, undefined, 40)
+    const timedOut = assert.rejects(timeoutRpc, { code: 'turn_timeout' })
+    const rpcReq1 = await conn.nextMessage()
+    assert.equal(rpcReq1.type, 'rpc_to_studio')
+    await timedOut
+    const cancelMsg1 = await conn.nextMessage()
+    assert.deepEqual(cancelMsg1, { type: 'rpc_cancel', req_id: rpcReq1.req_id })
+
+    // 2. AbortSignal abort rejects with AbortError and sends rpc_cancel.
+    const ac = new AbortController()
+    const abortRpc = client.callStudio('/tool', { name: 'studio_rewrite_prompt' }, ac.signal, 5000)
+    const rpcReq2 = await conn.nextMessage()
+    assert.equal(rpcReq2.type, 'rpc_to_studio')
+    ac.abort()
+    await assert.rejects(abortRpc, (err) => err.name === 'AbortError')
+    const cancelMsg2 = await conn.nextMessage()
+    assert.deepEqual(cancelMsg2, { type: 'rpc_cancel', req_id: rpcReq2.req_id })
+
+    // 3. Inbound { type: 'cancel', req_id } aborts in-flight op: 'llm' stream.
+    conn.send({ type: 'request', req_id: 'r-llm-cancel', op: 'llm', payload: { messages: [{ role: 'user', content: 'hi' }] } })
+    await streamStarted
+    conn.send({ type: 'cancel', req_id: 'r-llm-cancel' })
+    const llmResp = await conn.nextMessage()
+    assert.equal(llmResp.req_id, 'r-llm-cancel')
+    assert.equal(streamAborted, true)
+  } finally {
+    client.dispose()
+    await handlers.dispose()
+    await srv.close()
+  }
+})
+
+test('a workbench question pauses the deadline and resumes or stops its original turn', { timeout: 6000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-question-turn-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeFakeCtx(home)
+  const handlers = createHandlers(ctx)
+  t.after(() => handlers.dispose())
+  const session = 'cr_' + 'e'.repeat(32)
+  const sc = ctx.root.get('sessionController')
+  sc.prompt = async ({ sessionId }) => {
+    const agent = ctx.root.get('agents').get(sessionId)
+    agent.status = 'running'
+    const question = ctx.ask({ agent, questions: [{ id: 'style', question: '选择风格', options: [{ label: '写实' }] }] })
+    agent.whenIdle = async () => {
+      try {
+        const result = await question
+        await ctx.emit('session/event', { id: sessionId }, {
+          type: 'assistant/message', data: { message: { content: result.answers[0].selected.join(',') } },
+        })
+      } finally { agent.status = 'idle' }
+    }
+    return { ok: true }
+  }
+
+  for (const outcome of ['answer', 'stop']) {
+    const events = []
+    const opened = Promise.withResolvers()
+    const turn = handlers.runTurn({ session_id: session, turn_id: outcome, message: 'help me choose',
+      interactive_questions: true, timeout_seconds: 0.1 }, event => {
+      events.push(event)
+      if (event.type === 'question') opened.resolve(event.request_id)
+    })
+    const request_id = await opened.promise
+    const answer = { session_id: session, turn_id: outcome, request_id, answers: [{ id: 'style', selected: ['写实'] }] }
+    if (outcome === 'answer') {
+      await new Promise(resolve => setTimeout(resolve, 160))
+      assert.equal(handlers.answerQuestion(answer).ok, true)
+      await turn
+      assert.equal(events.find(event => event.type === 'question_resolved').outcome, 'answered')
+      assert.deepEqual(events.at(-1), { type: 'done', message: '写实' })
+    } else {
+      await handlers.stopTurn({ session_id: session })
+      await turn
+      assert.equal(events.find(event => event.type === 'question_resolved').outcome, 'cancelled')
+      assert.equal(events.at(-1).code, 'turn_stopped')
+    }
+    assert.equal(handlers.answerQuestion(answer).code, 'question_expired')
+  }
 })
