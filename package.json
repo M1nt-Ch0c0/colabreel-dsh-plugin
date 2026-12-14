@@ -1,9 +1,20 @@
 {
-  "name": "colabreel-dsh-plugin",
-  "version": "1.2.0",
+  "name": "colabreel",
+  "version": "1.2.1",
   "description": "DeepSeek Harness bridge plugin for ColabReel: connects Desktop & Web DSH instances over reverse WebSocket, adds Creative Studio context, tools and H3/image prompt skills to bridge-created sessions in the host's chosen mode.",
   "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/M1nt-Ch0c0/colabreel-dsh-plugin.git"
+  },
+  "homepage": "https://github.com/M1nt-Ch0c0/colabreel-dsh-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/M1nt-Ch0c0/colabreel-dsh-plugin/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -30,7 +41,8 @@
     "test": "node --test test/*.test.mjs"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.0.0",
+    "dsh": ">=0.2.2-rc.2 <0.4.0-0"
   },
   "dsh": {
     "bundle": {
@@ -40,13 +52,12 @@
       "platform": "web",
       "inject": [
         "@deepseek-ai/dsh-client-connection",
-        "@deepseek-ai/dsh-client-runtime",
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-slots"
       ]
     },
     "compatibility": {
-      "dsh": "0.2.2-rc.2",
+      "dsh": ">=0.2.2-rc.2 <0.4.0-0",
       "profiles": [
         "desktop",
         "web"

@@ -621,7 +621,7 @@ test('a cold legacy Studio transcript migrates in place while a native legacy ch
   assert.equal(native.contexts.size, 0)
   assert.equal(native.tools.size, 0)
   const bundle = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
-  assert.doesNotMatch(bundle, /dsh-agent-preset|colabreel-dsh-plugin\/tools/)
+  assert.doesNotMatch(bundle, /dsh-agent-preset|(?:colabreel|colabreel-dsh-plugin)\/tools/)
 })
 
 test('callStudio honors custom timeoutMs, sends rpc_cancel on timeout/abort, and inbound cancel aborts llm stream', { timeout: 6000 }, async t => {
@@ -741,4 +741,272 @@ test('a workbench question pauses the deadline and resumes or stops its original
     }
     assert.equal(handlers.answerQuestion(answer).code, 'question_expired')
   }
+})
+
+test('DSH 0.3.0 / Cordis 4.2 contract: strict proxy without .root, modelController, observeSession, command result, encoded images, RemoteError, entry-url, peer auth, and deferred status_update', { timeout: 6000 }, async t => {
+  const CORDIS_ROOT = Symbol.for('cordis.root')
+  const home = mkdtempSync(join(tmpdir(), 'cr-dsh030-unit-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const listeners = new Map()
+  const agents = new Map()
+  const routes = new Map()
+  const disposers = []
+  const injectCallbacks = []
+  let selected = { provider: 'deepseek-official', model: 'deepseek-flash' }
+  let observedDisposals = 0
+
+  const emit = (first, ...rest) => {
+    const [name, args] = typeof first === 'string' ? [first, rest] : [rest[0], rest.slice(1)]
+    for (const fn of listeners.get(name) || []) fn(...args)
+  }
+
+  const webServer = {
+    protocol: 'http:',
+    port: 4321,
+    getOrigin: () => 'http://127.0.0.1:4321',
+    register(route) {
+      routes.set(route.path, route)
+      return () => routes.delete(route.path)
+    },
+  }
+
+  function newAgent(id, preset = 'standard', createdAt = Date.now()) {
+    const tools = new Map()
+    const contexts = new Map()
+    const skills = new Map()
+    const scope = {
+      tools: { register(tool) { tools.set(tool.name, tool) } },
+      systemPrompt: { context(entry) { contexts.set(entry.name, entry) } },
+      skills: { register(skill) { skills.set(skill.name, skill) } },
+    }
+    const agent = {
+      id, preset, tools, contexts, skills, status: 'idle',
+      session: { header: { id, createdAt, agentPreset: preset } },
+      ctx: {
+        get: () => undefined,
+        plugin(plugin, config) {
+          plugin.apply(scope, config)
+          return { dispose() { tools.clear(); contexts.clear(); skills.clear() } }
+        },
+      },
+      model: { current: () => selected, select: next => { selected = { ...next } } },
+      whenIdle: () => Promise.resolve(),
+      cancel() {},
+    }
+    agents.set(id, agent)
+    return agent
+  }
+
+  let commandResult = { commandId: 'cmd-1', result: { kind: 'success', text: 'No compactable history yet.' } }
+  let promptBehavior = async ({ sessionId }) => {
+    emit('session/event', { id: sessionId }, { type: 'assistant/message', data: { message: { content: 'ok' } } })
+    emit('session/event', { id: sessionId }, { type: 'turn/end', data: { reason: { kind: 'stop' } } })
+    return { accepted: true }
+  }
+  let createThrows = null
+  const seenPrompts = []
+  const coldRecords = new Map()
+
+  const services = new Map([
+    ['webServer', webServer],
+    ['webApp', { getAdvertisedUrl: () => 'http://127.0.0.1:4321' }],
+    ['profileContext', { name: 'web', home }],
+    ['agentPresets', {
+      defaultId: 'standard',
+      list: async () => [{ id: 'standard' }],
+      presetForSession: (session) => {
+        if ('projections' in session) throw new Error('presetForSession must not be called on a SessionObservation')
+        return session.header.agentPreset
+      },
+    }],
+    ['modelController', {
+      catalog: async () => ({
+        default: selected,
+        routableProviders: ['deepseek-official'],
+        groups: [{ id: 'deepseek-official', name: 'DeepSeek', models: [{ id: 'deepseek-flash', name: 'Flash' }] }],
+        failures: [],
+      }),
+    }],
+    ['sessionController', {
+      // No modelCatalog() in DSH 0.3.0!
+      resolveAgent: async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } },
+      create: async ({ sessionId, agentPreset }) => {
+        if (createThrows) throw createThrows
+        const agent = newAgent(sessionId, agentPreset ?? 'standard')
+        emit('agent/created', { agent, source: 'startup' })
+        return { sessionId, agentPreset: agent.preset }
+      },
+      prompt: async (request) => {
+        seenPrompts.push(request)
+        return await promptBehavior(request)
+      },
+    }],
+    ['agentDefaultModel', {
+      currentSelection: () => selected,
+      saveSelection: async next => { selected = { ...next } },
+    }],
+    ['llm', {
+      resolveCallConfig: async ({ provider, model }) => {
+        if (provider !== 'deepseek-official' || model !== 'deepseek-flash') throw new Error('unconfigured')
+      },
+    }],
+    ['attachments', {
+      admitPromptContent: async content => content,
+      saveImage: async () => { throw new Error('saveImage should not be called directly when admitPromptContent exists') },
+    }],
+    ['commands', {
+      list: () => [{ name: 'compact', description: 'Compact', input: null, source: 'host' }],
+      find: (_agent, name) => (name === 'compact' ? { name: 'compact' } : null),
+      execute: async () => commandResult,
+    }],
+    ['sessionQuery', {
+      // No inspectSession() in DSH 0.3.0!
+      observeSession: async (id) => {
+        const record = coldRecords.get(id)
+        if (!record) throw Object.assign(new Error('not found'), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' })
+        return {
+          source: 'prepared',
+          header: record.header,
+          projections: { asOfSeq: 0, values: { agentPreset: record.preset } },
+          [Symbol.dispose]() { observedDisposals += 1 },
+        }
+      },
+    }],
+    ['agents', {
+      list: () => [...agents.values()],
+      get: id => agents.get(id),
+    }],
+  ])
+
+  const makeStrictProxy = (rootRef) => {
+    const raw = {
+      get: k => services.get(k),
+      emit,
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, new Set())
+        listeners.get(ev).add(fn)
+        return () => listeners.get(ev).delete(fn)
+      },
+      inject(deps, cb) { injectCallbacks.push({ deps, cb }) },
+      effect(setup) { disposers.push(setup()) },
+    }
+    const proxy = new Proxy(raw, {
+      get(target, prop, receiver) {
+        if (prop === CORDIS_ROOT) return rootRef ? rootRef() : proxy
+        if (prop === 'root') throw new Error('cannot get property "root" without inject')
+        if (prop in target) return Reflect.get(target, prop, receiver)
+        if (typeof prop === 'string' && services.has(prop)) return services.get(prop)
+        return undefined
+      },
+    })
+    return proxy
+  }
+  const rootCtx = makeStrictProxy(null)
+  const ctx = makeStrictProxy(() => rootCtx)
+
+  // Register DSH 0.3.0 token-auth entry-url listener
+  ctx.on('webserver/entry-url', (baseUrl, entries) => {
+    entries.push({ label: 'dsh web', url: `${baseUrl}/?token=dsh030tok`, open: true })
+  })
+
+  const handlers = createHandlers(ctx)
+  t.after(async () => {
+    for (const d of disposers.splice(0).reverse()) await d?.()
+    await handlers.dispose()
+  })
+
+  // 1. buildStatus uses modelController.catalog() and webserver/entry-url
+  const status = await handlers.buildStatus()
+  assert.equal(status.routable, true)
+  assert.equal(status.groups.length, 1)
+  assert.equal(status.groups[0].id, 'deepseek-official')
+  assert.equal(status.web_url, 'http://127.0.0.1:4321/?token=dsh030tok')
+
+  // 2. commands.execute() unwraps { commandId, result } for both success and error
+  const cmdEvents = []
+  await handlers.runTurn({ session_id: 'cr_' + '1'.repeat(32), message: '/compact', command: { name: 'compact', args: '', source: 'host' } }, e => cmdEvents.push(e))
+  assert.deepEqual(cmdEvents.at(-1), { type: 'done', message: 'No compactable history yet.' })
+
+  commandResult = { commandId: 'cmd-2', result: { kind: 'error', text: 'Compact failed' } }
+  const cmdErrEvents = []
+  await handlers.runTurn({ session_id: 'cr_' + '1'.repeat(32), message: '/compact', command: { name: 'compact', args: '', source: 'host' } }, e => cmdErrEvents.push(e))
+  assert.deepEqual(cmdErrEvents.at(-1), { type: 'error', code: 'model_error', message: 'Compact failed' })
+
+  // 3. Encoded image admission passes canonical base64 { type: 'image', mediaType, data }
+  const png1x1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const imgEvents = []
+  await handlers.runTurn({
+    session_id: 'cr_' + '1'.repeat(32),
+    message: 'look',
+    images: [{ label: 'Frame1', data_b64: `${png1x1}\n` }],
+  }, e => imgEvents.push(e))
+  assert.deepEqual(seenPrompts.at(-1).content, [
+    { type: 'text', text: 'look' },
+    { type: 'text', text: 'Frame1' },
+    { type: 'image', mediaType: 'image/png', data: png1x1 },
+  ])
+  assert.equal(imgEvents.at(-1).type, 'done')
+
+  // 4. Thrown RemoteError from sc.prompt and Cordis agent/error event both surface cleanly
+  promptBehavior = async () => { throw Object.assign(new Error('Model does not support images'), { code: 'session/attachment-invalid' }) }
+  const rejectEvents = []
+  await handlers.runTurn({ session_id: 'cr_' + '1'.repeat(32), message: 'hi' }, e => rejectEvents.push(e))
+  assert.deepEqual(rejectEvents.at(-1), { type: 'error', code: 'model_error', message: 'Model does not support images' })
+
+  promptBehavior = async ({ sessionId }) => {
+    emit('agent/error', { agent: agents.get(sessionId), error: new Error('upstream 401') })
+    return { accepted: true }
+  }
+  const agentErrEvents = []
+  await handlers.runTurn({ session_id: 'cr_' + '1'.repeat(32), message: 'hi' }, e => agentErrEvents.push(e))
+  assert.deepEqual(agentErrEvents.at(-1), { type: 'error', code: 'model_error', message: 'upstream 401' })
+
+  // 5. Thrown RemoteError from sc.create returns a structured error
+  createThrows = Object.assign(new Error('preset unavailable'), { code: 'agent-preset/not-found' })
+  const createErr = await handlers.runTurn({ session_id: 'cr_' + '2'.repeat(32), message: 'hi' }, () => {})
+  assert.equal(createErr.ok, false)
+  assert.equal(createErr.error, 'preset unavailable')
+  createThrows = null
+
+  // 6. observeSession is used for cold canForget & disposes observation lease
+  const legacyColdId = 'wr_legacy_cold_1'
+  coldRecords.set(legacyColdId, { header: { id: legacyColdId, createdAt: 1000 }, preset: 'colabreel' })
+  assert.equal(await handlers.sessions.canForget(legacyColdId), true)
+  assert.equal(await handlers.sessions.canForget('cr_' + '9'.repeat(32)), false)
+  assert.equal(observedDisposals, 1)
+
+  // 7. webServer route auth accepts DSH 0.3.0 owner peer and rejects guest peer, and deferred status_update flushes on hello_ack
+  const srv = startMockColabServer('tok-030')
+  const backendUrl = await srv.listen()
+  t.after(() => srv.close())
+  writeStoredConfig({ backendUrl, bridgeToken: 'tok-030' }, home)
+  const helloP = srv.nextHello()
+  await apply(ctx)
+  const statusRoute = routes.get('/colabreel/api/status')
+  assert.ok(statusRoute, 'webServer registered /colabreel/api/status')
+  const makeMockRes = () => {
+    const out = { status: 0, body: '' }
+    return {
+      writeHead(code) { out.status = code },
+      end(buf) { out.body = String(buf || '') },
+      out,
+    }
+  }
+  const guestRes = makeMockRes()
+  await statusRoute.handler({ method: 'GET', headers: {} }, guestRes, { principal: { kind: 'guest' } })
+  assert.equal(guestRes.out.status, 403)
+  const ownerRes = makeMockRes()
+  await statusRoute.handler({ method: 'GET', headers: {} }, ownerRes, { principal: { kind: 'owner' } })
+  assert.equal(ownerRes.out.status, 200)
+  assert.equal(JSON.parse(ownerRes.out.body).ok, true)
+
+  // Trigger sessionController/llm inject before hello_ack so sendStatusUpdate queues pendingStatusUpdate
+  const { conn } = await helloP
+  for (const { deps, cb } of injectCallbacks) {
+    if (deps.includes('sessionController')) cb(ctx)
+  }
+  conn.send({ type: 'hello_ack', ok: true })
+  const updateMsg = await conn.nextMessage()
+  assert.equal(updateMsg.type, 'status_update')
+  assert.equal(updateMsg.status.ready, true)
 })

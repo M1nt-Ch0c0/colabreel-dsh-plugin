@@ -78,3 +78,33 @@ test('timed question claims release on answer and cancellation removes stale req
   assert.equal(bridge.answer({ session_id: 's1', turn_id: 't1', request_id: events[0].request_id }).code, 'question_expired')
   bridge.dispose()
 })
+
+test('question bridge reads userQuestions via Cordis 4.2 symbol root without accessing ctx.root', async () => {
+  const listeners = new Map()
+  let attached = false
+  const root = {
+    get: name => name === 'userQuestions' ? { async *attachWait() { attached = true; yield { remainingMs: 50 } } } : undefined,
+  }
+  const ctx = new Proxy({
+    on(name, fn) { listeners.set(name, fn); return () => listeners.delete(name) },
+  }, {
+    get(target, prop, receiver) {
+      if (prop === Symbol.for('cordis.root')) return root
+      if (prop === 'root') throw new Error('cannot get property "root" without inject')
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+  const bridge = createQuestionBridge(ctx)
+  const agent = { id: 's42' }
+  const ac = new AbortController()
+  const events = []
+  bridge.bind(agent, 's42', 't42', ev => events.push(ev), ac.signal, () => {})
+  const pending = listeners.get('user-questions/request')({ agent, questions: [batch[0]], wait: { timed: true, callId: 'c42' } }, () => {})
+  await delay(5)
+  assert.equal(attached, true)
+  assert.equal(bridge.answer({
+    session_id: 's42', turn_id: 't42', request_id: events[0].request_id, answers: [{ id: 'style', selected: ['写实'] }],
+  }).ok, true)
+  await pending
+  bridge.dispose()
+})

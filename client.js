@@ -1,9 +1,9 @@
-// Zero-dependency browser settings surface for `colabreel-dsh-plugin` in DSH Desktop & Web.
-(() => {
+// Zero-dependency browser settings surface for `colabreel` in DSH Desktop & Web.
+;(() => {
   const MODULE_URL = typeof document !== 'undefined' ? document.currentScript?.src : undefined
 
   window.__ModuleLoader__.load({
-    id: 'colabreel-dsh-plugin',
+    id: 'colabreel',
     factory: (require) => {
       const ReactMod = require('react')
       const React = ReactMod?.default || ReactMod
@@ -263,19 +263,19 @@
       }
 
       function DetailView({ view } = {}) {
-        if (view === 'summary') return h('span', null, 'ColabReel 桥接 · 1.0.0')
+        if (view === 'summary') return h('span', null, 'ColabReel 桥接 · 1.2.1')
         return h(BridgePanel)
       }
 
       return {
-        name: 'colabreel-dsh-plugin',
+        name: 'colabreel',
         inject: ['slots'],
         apply(ctx) {
           ctx.slots.inject('plugins.bundle.config', () =>
-            ctx.slots.register({ name: 'plugins.bundle.config', key: 'colabreel-dsh-plugin' }, DetailView)
+            ctx.slots.register({ name: 'plugins.bundle.config', key: 'colabreel' }, DetailView)
           )
           ctx.slots.inject('plugins.row.config', () =>
-            ctx.slots.register({ name: 'plugins.row.config', key: 'colabreel-dsh-plugin#colabreel-bridge' }, DetailView)
+            ctx.slots.register({ name: 'plugins.row.config', key: 'colabreel#colabreel-bridge' }, DetailView)
           )
           ctx.slots.inject('settings.section', () =>
             ctx.slots.register({

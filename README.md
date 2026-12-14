@@ -1,4 +1,4 @@
-# colabreel-dsh-plugin
+# colabreel
 
 DeepSeek Harness (`dsh`) plugin for **[ColabReel](https://github.com/M1nt-Ch0c0/ColabReel)**.
 
@@ -8,18 +8,18 @@ Connects your host DeepSeek Harness instance (Electron **DeepSeek Harness Deskto
 
 ### Desktop Client (`DeepSeek Harness.app`)
 
-1. Open **Plugins** in DeepSeek Harness and install `github:M1nt-Ch0c0/colabreel-dsh-plugin` (or via CLI):
+1. Open **Plugins** in DeepSeek Harness, click **Add Plugin**, and enter `colabreel` (or install via CLI):
 
 ```bash
-dsh plugin --profile desktop add github:M1nt-Ch0c0/colabreel-dsh-plugin
+dsh plugin --profile desktop add colabreel
 ```
 
-2. Open **Settings → ColabReel** (or Plugin Settings → `colabreel-dsh-plugin`), paste your **ColabReel Backend URL** (e.g. `http://127.0.0.1:8787`) and **Pairing Token** from ColabReel Settings, then click **Save & Connect**.
+2. Open **Settings → ColabReel** (or Plugin Settings → `colabreel`), paste your **ColabReel Backend URL** (e.g. `http://127.0.0.1:8787`) and **Pairing Token** from ColabReel Settings, then click **Save & Connect**.
 
 ### Web Profile (`dsh web`)
 
 ```bash
-dsh plugin --profile web add github:M1nt-Ch0c0/colabreel-dsh-plugin
+dsh plugin --profile web add colabreel
 dsh web
 ```
 

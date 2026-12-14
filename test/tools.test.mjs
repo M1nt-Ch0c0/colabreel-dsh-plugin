@@ -56,3 +56,26 @@ test('a rewrite tool result renders the saved reference image alongside the writ
   assert.deepEqual(label, { type: 'text', text: '首帧' })
   assert.deepEqual(image, { type: 'image', attachment })
 })
+
+test('studio_rewrite_prompt reads attachments via Cordis 4.2 symbol root without accessing ctx.root', async (t) => {
+  const registered = new Map()
+  const attachment = { attachmentId: 'cordis42-image' }
+  const ref = { label: '参考图', data_b64: 'iVBORw0KGgo=' }
+  t.mock.method(getBridgeBus(), 'callStudio', async () => ({ plan_id: 'p42', tasks: [], images: [ref] }))
+  const root = { get: name => name === 'attachments' ? { saveImage: async () => attachment } : undefined }
+  const ctx = new Proxy({
+    tools: { register: tool => registered.set(tool.name, tool) },
+  }, {
+    get(target, prop, receiver) {
+      if (prop === Symbol.for('cordis.root')) return root
+      if (prop === 'root') throw new Error('cannot get property "root" without inject')
+      return Reflect.get(target, prop, receiver)
+    },
+  })
+  apply(ctx)
+  const tool = registered.get('studio_rewrite_prompt')
+  const value = await tool.execute({ instruction: '改写' }, { agent: { id: 'test42' } })
+  const [, label, image] = tool.output.render({ instruction: '改写' }, value)
+  assert.deepEqual(label, { type: 'text', text: '参考图' })
+  assert.deepEqual(image, { type: 'image', attachment })
+})
