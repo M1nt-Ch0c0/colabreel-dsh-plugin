@@ -79,3 +79,52 @@ test('studio_rewrite_prompt reads attachments via Cordis 4.2 symbol root without
   assert.deepEqual(label, { type: 'text', text: '参考图' })
   assert.deepEqual(image, { type: 'image', attachment })
 })
+
+test('synced remote tools from bridgeBus take precedence, watch timeout_ms extends RPC timeout, and shot timing honors scene_index', async (t) => {
+  const bus = getBridgeBus()
+  const prevRemote = bus.remoteTools
+  t.after(() => { bus.remoteTools = prevRemote })
+
+  const customTools = [
+    {
+      name: 'studio_jobs',
+      description: 'synced watch tool',
+      parameters: { type: 'object', properties: { op: { type: 'string' }, timeout_ms: { type: 'integer' } }, required: ['op'] },
+    },
+  ]
+  assert.equal(bus.setRemoteTools(customTools), true)
+
+  const timeouts = []
+  t.mock.method(bus, 'callStudio', async (path, _body, _signal, timeoutMs) => {
+    timeouts.push([path, timeoutMs])
+    if (path === '/context') {
+      return {
+        selected_step: 'v3',
+        steps: [
+          { id: 'v3', name: '第 3 段', type: 'video_gen', enabled: true, config: { scene_index: 3, num_frames: 120 } },
+        ],
+      }
+    }
+    return { matched: true }
+  })
+
+  const registered = new Map()
+  apply({ tools: { register: tool => registered.set(tool.name, tool) } })
+  assert.deepEqual([...registered.keys()], ['studio_jobs', 'studio_shot_timing'])
+  assert.equal(registered.get('studio_jobs').description, 'synced watch tool')
+
+  await registered.get('studio_jobs').execute({ op: 'watch', timeout_ms: 45_000 }, { agent: { id: 's1' } })
+  assert.deepEqual(timeouts[0], ['/tool', 55_000])
+
+  const timing = JSON.parse(await registered.get('studio_shot_timing').execute({}, { agent: { id: 's1' } }))
+  assert.deepEqual(timing, {
+    video_node: '第 3 段',
+    shots: 1,
+    scene_index: 3,
+    frames_per_shot: 120,
+    fps: 24,
+    seconds_per_shot: 5,
+    total_seconds: 5,
+  })
+})
+

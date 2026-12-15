@@ -1010,3 +1010,30 @@ test('DSH 0.3.0 / Cordis 4.2 contract: strict proxy without .root, modelControll
   assert.equal(updateMsg.type, 'status_update')
   assert.equal(updateMsg.status.ready, true)
 })
+
+test('hello_ack carrying tools updates client.remoteTools and fires onToolsSync', { timeout: 5000 }, async (t) => {
+  const srv = startMockColabServer('tok-sync')
+  const url = await srv.listen()
+  t.after(() => srv.close())
+  const synced = []
+  const client = new ColabReelBridgeClient(
+    { buildStatus: async () => ({ ready: true, host_profile: 'web' }) },
+    {
+      pluginConfig: { backendUrl: url, bridgeToken: 'tok-sync' },
+      onToolsSync: (tools) => synced.push(tools),
+    },
+  )
+  t.after(() => client.dispose())
+  const helloP = srv.nextHello()
+  client.start()
+  const { hello, conn } = await helloP
+  assert.equal(hello.type, 'hello')
+  const pushed = [{ name: 'studio_jobs', description: 'v2', parameters: { type: 'object', properties: {} } }]
+  conn.send({ type: 'hello_ack', ok: true, tools: pushed })
+  conn.send({ type: 'ping', ts: 7 })
+  assert.deepEqual(await conn.nextMessage(), { type: 'pong', ts: 7 })
+  assert.equal(client.connected, true)
+  assert.deepEqual(client.remoteTools, pushed)
+  assert.deepEqual(synced, [pushed])
+})
+
