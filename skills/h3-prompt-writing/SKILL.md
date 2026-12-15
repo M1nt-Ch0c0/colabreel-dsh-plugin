@@ -38,5 +38,5 @@ Read `references/ref-en.txt` for label rules, retention analysis, and complete e
 - Keep reference labels consistent (e.g. `<Picture 1>`, `<Video 1>`, `<Audio 1>`) across every section.
 - Prefer concrete visual and audio details over abstract words like "cinematic" or "beautiful".
 - When using keyframes (I2VA / FL2VA / L2VA), clearly state how the first and/or last frame connects to the timeline.
-- Consistency asymmetry: video generation holds character likeness well, but tends to drift on background/environment after 2–3 seconds. For single-scene continuity and multi-segment chains, keep `scene_lock` enabled (or explicitly anchor key light color temperature/direction, fixed background objects, and spatial layout) and avoid unplanned camera cuts.
+- Consistency asymmetry: video generation holds character likeness well, but tends to drift on background/environment after 2–3 seconds. For single-scene continuity and multi-segment chains, explicitly anchor key light color temperature/direction, fixed background objects, and spatial layout, and avoid unplanned camera cuts.
 - For multi-segment continuation, prefer native `ref2va` (`video_task: "continue"` with `video_from`/`video_round_id`) or `auto_chain` last-frame continuation paired with per-node `scene_index`.
