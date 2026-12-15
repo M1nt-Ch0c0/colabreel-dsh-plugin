@@ -128,3 +128,28 @@ test('synced remote tools from bridgeBus take precedence, watch timeout_ms exten
   })
 })
 
+test('getBridgeBus upgrades a pre-existing legacy global singleton without losing activeClient', () => {
+  const BUS_KEY = Symbol.for('colabreel.bridgeBus')
+  const prev = globalThis[BUS_KEY]
+  const sentinelClient = { connected: true, callStudio: async () => ({ ok: true }) }
+  try {
+    // Simulate parent plugin version having initialized the singleton without getTools/setRemoteTools.
+    globalThis[BUS_KEY] = {
+      activeClient: sentinelClient,
+      callStudio: (...args) => sentinelClient.callStudio(...args),
+      isConnected: () => true,
+    }
+    const bus = getBridgeBus()
+    assert.equal(bus.activeClient, sentinelClient)
+    assert.equal(typeof bus.getTools, 'function')
+    assert.equal(typeof bus.setRemoteTools, 'function')
+    assert.equal(bus.getTools(), null)
+
+    const registered = new Map()
+    apply({ tools: { register: tool => registered.set(tool.name, tool) } })
+    assert.ok(registered.has('studio_read_context'))
+    assert.ok(registered.has('studio_shot_timing'))
+  } finally {
+    globalThis[BUS_KEY] = prev
+  }
+})
