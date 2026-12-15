@@ -1118,3 +1118,66 @@ test('reconnecting to an older host without tools clears remoteTools and refresh
   assert.equal(mounted.length, 2)
   assert.equal(mounted[1].tools, null)
 })
+
+test('concurrent refreshTools and restore serialize scope replacement without leaking duplicate scopes', { timeout: 5000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-serial-scope-'))
+  const bus = getBridgeBus()
+  t.after(() => {
+    bus.setRemoteTools(null)
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  const fakeCtx = makeFakeCtx(home)
+  const sessions = new BridgeSessions(fakeCtx, join(home, 'sessions'), join(home, 'skills'))
+  t.after(() => sessions.dispose())
+
+  let releaseFirstDispose
+  const firstDisposeStarted = new Promise(resolve => { releaseFirstDispose = resolve })
+  let finishFirstDispose
+  const firstDisposeGate = new Promise(resolve => { finishFirstDispose = resolve })
+
+  const mounted = []
+  const agent = {
+    id: 'sess-serial-1',
+    status: 'idle',
+    session: { header: { id: 'sess-serial-1', createdAt: 1700000001 } },
+    ctx: {
+      plugin(_plugin, cfg) {
+        const idx = mounted.length
+        const record = { idx, tools: cfg.tools, disposed: false }
+        mounted.push(record)
+        const p = Promise.resolve()
+        p.dispose = async () => {
+          if (idx === 0) {
+            releaseFirstDispose()
+            await firstDisposeGate
+          }
+          record.disposed = true
+        }
+        return p
+      },
+    },
+  }
+  sessions.remember(agent)
+  await sessions.restore(agent)
+  assert.equal(mounted.length, 1)
+
+  // Switch tools so refreshTools must replace scope #0.
+  const nextTools = [{ name: 'studio_jobs', description: 'v3', parameters: { type: 'object', properties: {} } }]
+  bus.setRemoteTools(nextTools)
+
+  const refreshP = sessions.refreshTools()
+  await firstDisposeStarted
+
+  // While scope #0 disposal is in flight, a concurrent restore (e.g. from sessions.resolve) arrives.
+  const concurrentRestoreP = sessions.restore(agent)
+  finishFirstDispose()
+  await Promise.all([refreshP, concurrentRestoreP])
+
+  assert.equal(mounted[0].disposed, true)
+  assert.equal(mounted.length, 2, 'must mount exactly one replacement scope, not two')
+  assert.deepEqual(mounted[1].tools, nextTools)
+
+  await sessions.dispose()
+  assert.equal(mounted.every(m => m.disposed), true, 'every mounted scope must be disposed on teardown')
+})
