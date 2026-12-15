@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { ColabReelBridgeClient } from '../lib/bridge-client.mjs'
+import { BridgeSessions } from '../lib/bridge-sessions.mjs'
 import { buildBridgeWsUrl, readStoredConfig, writeStoredConfig } from '../lib/config.mjs'
 import { createHandlers } from '../lib/handlers.mjs'
 import { apply } from '../lib/index.mjs'
@@ -1009,4 +1010,174 @@ test('DSH 0.3.0 / Cordis 4.2 contract: strict proxy without .root, modelControll
   const updateMsg = await conn.nextMessage()
   assert.equal(updateMsg.type, 'status_update')
   assert.equal(updateMsg.status.ready, true)
+})
+
+test('hello_ack carrying tools updates client.remoteTools and fires onToolsSync', { timeout: 5000 }, async (t) => {
+  const srv = startMockColabServer('tok-sync')
+  const url = await srv.listen()
+  t.after(() => srv.close())
+  const synced = []
+  const client = new ColabReelBridgeClient(
+    { buildStatus: async () => ({ ready: true, host_profile: 'web' }) },
+    {
+      pluginConfig: { backendUrl: url, bridgeToken: 'tok-sync' },
+      onToolsSync: (tools) => synced.push(tools),
+    },
+  )
+  t.after(() => client.dispose())
+  const helloP = srv.nextHello()
+  client.start()
+  const { hello, conn } = await helloP
+  assert.equal(hello.type, 'hello')
+  const pushed = [{ name: 'studio_jobs', description: 'v2', parameters: { type: 'object', properties: {} } }]
+  conn.send({ type: 'hello_ack', ok: true, tools: pushed })
+  conn.send({ type: 'ping', ts: 7 })
+  assert.deepEqual(await conn.nextMessage(), { type: 'pong', ts: 7 })
+  assert.equal(client.connected, true)
+  assert.deepEqual(client.remoteTools, pushed)
+  assert.deepEqual(synced, [pushed])
+})
+
+test('reconnecting to an older host without tools clears remoteTools and refreshes scopes back to fallback', { timeout: 5000 }, async (t) => {
+  const newSrv = startMockColabServer('tok-new')
+  const oldSrv = startMockColabServer('tok-old')
+  const newUrl = await newSrv.listen()
+  const oldUrl = await oldSrv.listen()
+  const home = mkdtempSync(join(tmpdir(), 'cr-fallback-tools-'))
+  const bus = getBridgeBus()
+  t.after(async () => {
+    bus.setRemoteTools(null)
+    await newSrv.close()
+    await oldSrv.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  const synced = []
+  const client = new ColabReelBridgeClient(
+    { buildStatus: async () => ({ ready: true, host_profile: 'web' }) },
+    {
+      pluginConfig: { backendUrl: newUrl, bridgeToken: 'tok-new' },
+      onToolsSync: (tools) => {
+        synced.push(tools)
+        bus.setRemoteTools(tools)
+      },
+    },
+  )
+  t.after(() => client.dispose())
+
+  // 1. Pair with a new host advertising custom tool schemas.
+  const firstHello = newSrv.nextHello()
+  client.start()
+  const { conn: newConn } = await firstHello
+  const pushed = [{ name: 'studio_jobs', description: 'v2-only', parameters: { type: 'object', properties: {} } }]
+  newConn.send({ type: 'hello_ack', ok: true, tools: pushed })
+  newConn.send({ type: 'ping', ts: 1 })
+  await newConn.nextMessage()
+  assert.deepEqual(client.remoteTools, pushed)
+  assert.deepEqual(bus.getTools(), pushed)
+
+  // Track a managed idle agent scope mounted with the remote tools.
+  const mounted = []
+  const fakeCtx = makeFakeCtx(home)
+  const sessions = new BridgeSessions(fakeCtx, join(home, 'sessions'), join(home, 'skills'))
+  t.after(() => sessions.dispose())
+  const agent = {
+    id: 'sess-fallback-1',
+    status: 'idle',
+    session: { header: { id: 'sess-fallback-1', createdAt: 1700000000 } },
+    ctx: {
+      plugin(_plugin, cfg) {
+        const record = { tools: cfg.tools, disposed: false }
+        mounted.push(record)
+        const p = Promise.resolve()
+        p.dispose = async () => { record.disposed = true }
+        return p
+      },
+    },
+  }
+  sessions.remember(agent)
+  await sessions.restore(agent)
+  assert.equal(mounted.length, 1)
+  assert.deepEqual(mounted[0].tools, pushed)
+
+  // 2. Reconfigure to an older host whose hello_ack omits `tools`.
+  const oldHello = oldSrv.nextHello()
+  client.reloadConfig({ backendUrl: oldUrl, bridgeToken: 'tok-old' })
+  const { conn: oldConn } = await oldHello
+  oldConn.send({ type: 'hello_ack', ok: true })
+  oldConn.send({ type: 'ping', ts: 2 })
+  await oldConn.nextMessage()
+
+  assert.equal(client.remoteTools, null)
+  assert.equal(bus.getTools(), null)
+  assert.deepEqual(synced, [pushed, null])
+
+  // 3. Refreshing sessions disposes the stale remote scope and remounts with null (fallback to STUDIO_TOOLS).
+  await sessions.refreshTools()
+  assert.equal(mounted[0].disposed, true)
+  assert.equal(mounted.length, 2)
+  assert.equal(mounted[1].tools, null)
+})
+
+test('concurrent refreshTools and restore serialize scope replacement without leaking duplicate scopes', { timeout: 5000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-serial-scope-'))
+  const bus = getBridgeBus()
+  t.after(() => {
+    bus.setRemoteTools(null)
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  const fakeCtx = makeFakeCtx(home)
+  const sessions = new BridgeSessions(fakeCtx, join(home, 'sessions'), join(home, 'skills'))
+  t.after(() => sessions.dispose())
+
+  let releaseFirstDispose
+  const firstDisposeStarted = new Promise(resolve => { releaseFirstDispose = resolve })
+  let finishFirstDispose
+  const firstDisposeGate = new Promise(resolve => { finishFirstDispose = resolve })
+
+  const mounted = []
+  const agent = {
+    id: 'sess-serial-1',
+    status: 'idle',
+    session: { header: { id: 'sess-serial-1', createdAt: 1700000001 } },
+    ctx: {
+      plugin(_plugin, cfg) {
+        const idx = mounted.length
+        const record = { idx, tools: cfg.tools, disposed: false }
+        mounted.push(record)
+        const p = Promise.resolve()
+        p.dispose = async () => {
+          if (idx === 0) {
+            releaseFirstDispose()
+            await firstDisposeGate
+          }
+          record.disposed = true
+        }
+        return p
+      },
+    },
+  }
+  sessions.remember(agent)
+  await sessions.restore(agent)
+  assert.equal(mounted.length, 1)
+
+  // Switch tools so refreshTools must replace scope #0.
+  const nextTools = [{ name: 'studio_jobs', description: 'v3', parameters: { type: 'object', properties: {} } }]
+  bus.setRemoteTools(nextTools)
+
+  const refreshP = sessions.refreshTools()
+  await firstDisposeStarted
+
+  // While scope #0 disposal is in flight, a concurrent restore (e.g. from sessions.resolve) arrives.
+  const concurrentRestoreP = sessions.restore(agent)
+  finishFirstDispose()
+  await Promise.all([refreshP, concurrentRestoreP])
+
+  assert.equal(mounted[0].disposed, true)
+  assert.equal(mounted.length, 2, 'must mount exactly one replacement scope, not two')
+  assert.deepEqual(mounted[1].tools, nextTools)
+
+  await sessions.dispose()
+  assert.equal(mounted.every(m => m.disposed), true, 'every mounted scope must be disposed on teardown')
 })
