@@ -1,0 +1,115 @@
+name: Publish to npm
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Verify npm CLI supports OIDC trusted publishing
+        run: |
+          npm --version
+          node -e '
+            const { execSync } = require("node:child_process");
+            const ver = execSync("npm --version", { encoding: "utf8" }).trim();
+            const [maj, min, pat] = ver.split(/[.+-]/).slice(0, 3).map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            if (!ok) {
+              console.log(`Upgrading npm from ${ver} to >=11.5.1 for OIDC trusted publishing...`);
+              execSync("npm install -g npm@^11.5.1", { stdio: "inherit" });
+            }
+          '
+
+      - name: Run tests
+        run: npm test
+
+      - name: Validate release ref, package version, and client label
+        id: meta
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const version = String(pkg.version || "").trim();
+            const name = String(pkg.name || "").trim();
+            if (!name || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+              throw new Error(`Invalid package metadata: ${name}@${version}`);
+            }
+            const ref = process.env.GITHUB_REF || "";
+            if (ref !== "refs/heads/main" && !ref.startsWith("refs/tags/v")) {
+              throw new Error(`Refusing to publish from unsupported ref: ${ref}`);
+            }
+            if (ref.startsWith("refs/tags/v")) {
+              const tagVersion = ref.slice("refs/tags/v".length);
+              if (tagVersion !== version) {
+                throw new Error(`Tag v${tagVersion} does not match package.json version ${version}`);
+              }
+            }
+            const clientJs = fs.readFileSync("client.js", "utf8");
+            const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            if (!new RegExp(`ColabReel 桥接 · ${escaped}(?=[\x27"\x60])`).test(clientJs)) {
+              throw new Error(`client.js summary label does not match package.json version ${version}`);
+            }
+            const distTag = version.includes("-") ? "next" : "latest";
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `name=${name}\nversion=${version}\ndist_tag=${distTag}\n`);
+          '
+
+      - name: Check if version is already published
+        id: check
+        env:
+          PKG_NAME: ${{ steps.meta.outputs.name }}
+          PKG_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if PUBLISHED=$(npm view "${PKG_NAME}@${PKG_VERSION}" version 2>/dev/null) && [ "${PUBLISHED}" = "${PKG_VERSION}" ]; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::${PKG_NAME}@${PKG_VERSION} is already published on npm; skipping."
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Preview tarball contents
+        if: steps.check.outputs.already_published != 'true'
+        run: npm pack --dry-run
+
+      - name: Publish to npm
+        if: steps.check.outputs.already_published != 'true'
+        env:
+          PUBLISH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PKG_NAME: ${{ steps.meta.outputs.name }}
+          PKG_VERSION: ${{ steps.meta.outputs.version }}
+          DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PUBLISH_TOKEN:-}" ]; then
+            AUTH_MODE="NPM_TOKEN secret"
+            USERCONFIG="$(mktemp)"
+            trap 'rm -f "$USERCONFIG"' EXIT
+            chmod 600 "$USERCONFIG"
+            printf '//registry.npmjs.org/:_authToken=%s\n' "${PUBLISH_TOKEN}" > "$USERCONFIG"
+            NPM_CONFIG_USERCONFIG="$USERCONFIG" npm publish --provenance --access public --tag "${DIST_TAG}"
+          else
+            AUTH_MODE="OIDC Trusted Publishing"
+            npm publish --provenance --access public --tag "${DIST_TAG}"
+          fi
+          {
+            echo "### Published \`${PKG_NAME}@${PKG_VERSION}\` (\`${DIST_TAG}\`)"
+            echo "- Auth: ${AUTH_MODE}"
+            echo "- Registry: https://www.npmjs.com/package/${PKG_NAME}/v/${PKG_VERSION}"
+          } >> "$GITHUB_STEP_SUMMARY"
