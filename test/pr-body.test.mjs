@@ -32,6 +32,38 @@ test('validatePrBody accepts valid tool impact and ColabReel commit/PR links', (
   }
 })
 
+test('validatePrBody preserves nested subsections and fenced code blocks inside required sections', () => {
+  const nestedBody = `
+## 对工具的影响
+
+### 工具参数
+新增 \`timeout_ms\` 上限说明。
+
+\`\`\`md
+## 示例代码块里的标题不应截断章节
+\`\`\`
+
+## 关联 ColabReel 仓提交
+
+### 相关 PR
+- https://github.com/M1nt-Ch0c0/ColabReel/pull/93
+`
+  assert.deepEqual(validatePrBody(nestedBody), [])
+})
+
+test('validatePrBody stops at same-or-higher heading so links in later sections do not satisfy required section', () => {
+  const leakedLink = `
+## 对工具的影响
+无工具变更（仅调整校验逻辑）。
+
+## 关联 ColabReel 仓提交
+
+## 其他说明
+- https://github.com/M1nt-Ch0c0/ColabReel/pull/93
+`
+  assert.equal(validatePrBody(leakedLink).length, 1)
+})
+
 test('validatePrBody rejects missing sections, empty tool impact, or unrelated links', () => {
   assert.equal(validatePrBody('just a quick fix').length, 2)
 
