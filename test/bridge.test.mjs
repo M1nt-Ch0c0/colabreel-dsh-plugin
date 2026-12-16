@@ -1219,6 +1219,9 @@ test('turn deadline cancels the DSH agent with a valid AgentCancelCause', { time
     return { ok: true }
   }
   const events = []
+  // The plugin's deadline timer is unref()'d; keep the loop alive so the test observes it firing.
+  const keepAlive = setInterval(() => {}, 1000)
+  t.after(() => clearInterval(keepAlive))
   await handlers.runTurn({ session_id: 'cr_' + 'f'.repeat(32), turn_id: 'slow', message: 'slow', timeout_seconds: 0.05 },
     event => events.push(event))
   assert.deepEqual(causes, [{ kind: 'hook', reason: 'colabreel-turn-timeout' }])
