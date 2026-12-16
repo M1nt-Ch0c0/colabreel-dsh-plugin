@@ -132,3 +132,12 @@ test('getBridgeBus upgrades a pre-existing legacy global singleton without losin
     globalThis[BUS_KEY] = prev
   }
 })
+
+test('client.js summary label matches package.json version (checked again by the publish workflow)', async () => {
+  const { readFileSync } = await import('node:fs')
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const labels = [...client.matchAll(/ColabReel 桥接 · ([0-9][0-9A-Za-z.-]*)/g)].map(m => m[1])
+  assert.ok(labels.length > 0, 'client.js summary label not found')
+  assert.deepEqual([...new Set(labels)], [pkg.version])
+})
