@@ -46,3 +46,11 @@ A profile that was running during installation can show the settings panel befor
 In a paired chat, the assistant can ask for a choice, several choices, or a written answer. Submitting or skipping a question continues the same DSH turn. The normal turn timeout pauses while a question is open. Stopping the turn or disconnecting the host closes the question. Native DSH chats, approvals, and plan reviews use the host interface.
 
 Interactive forms require a ColabReel server that sends `interactive_questions: true` on foreground turns. Background writing and older servers use text clarifications. Updating both components and reloading the plugin enables the forms. Studio resumes its own archived sessions when possible and reports an archive or block that still prevents a turn from continuing.
+
+## Contributing
+
+Pull requests targeting `main` must pass `Plugin tests` and `PR policy` (enforced by [main branch ruleset](.github/rulesets/main-pr-policy.json)). Please fill in both required sections from the [PR template](.github/pull_request_template.md):
+
+- **对工具的影响**：说明本次改动对 `studio_*` 工具名称、schema、参数、行为或提示词/技能的影响（无影响时明确写明“无工具变更”及原因）。
+- **关联 ColabReel 仓提交**：附上对应的 `M1nt-Ch0c0/ColabReel` commit 或 PR 链接（如 `https://github.com/M1nt-Ch0c0/ColabReel/commit/<sha>`、`.../pull/<num>` 或 `M1nt-Ch0c0/ColabReel#<num>`）。
+
