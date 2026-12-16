@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,7 +8,7 @@ import test from 'node:test'
 import { ColabReelBridgeClient } from '../lib/bridge-client.mjs'
 import { BridgeSessions } from '../lib/bridge-sessions.mjs'
 import { buildBridgeWsUrl, readStoredConfig, writeStoredConfig } from '../lib/config.mjs'
-import { createHandlers } from '../lib/handlers.mjs'
+import { createHandlers, TURN_TIMEOUT_CANCEL } from '../lib/handlers.mjs'
 import { apply } from '../lib/index.mjs'
 import { getBridgeBus } from '../lib/shared.mjs'
 
@@ -1180,4 +1180,67 @@ test('concurrent refreshTools and restore serialize scope replacement without le
 
   await sessions.dispose()
   assert.equal(mounted.every(m => m.disposed), true, 'every mounted scope must be disposed on teardown')
+})
+
+test('handshake without hello_ack times out, abandons the socket and reconnects', { timeout: 6000 }, async t => {
+  const srv = startMockColabServer('tok-hello')
+  const url = await srv.listen()
+  t.after(() => srv.close())
+  const states = []
+  const client = new ColabReelBridgeClient(
+    { buildStatus: async () => ({ ready: true, host_profile: 'web' }) },
+    { pluginConfig: { backendUrl: url, bridgeToken: 'tok-hello' }, helloTimeoutMs: 150, onStateChange: s => states.push(s) },
+  )
+  t.after(() => client.dispose())
+  const first = srv.nextHello()
+  client.start()
+  await first // never acknowledged: the server stays silent like a half-open path
+  const second = srv.nextHello()
+  const { conn } = await second
+  assert.ok(states.some(s => s.state === 'reconnecting' && s.lastError === '握手超时'))
+  await acknowledgeHost(conn)
+  assert.equal(client.connected, true)
+})
+
+test('turn deadline cancels the DSH agent with a valid AgentCancelCause', { timeout: 5000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-cancel-cause-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeFakeCtx(home)
+  const handlers = createHandlers(ctx)
+  t.after(() => handlers.dispose())
+  const sc = ctx.root.get('sessionController')
+  const causes = []
+  sc.prompt = async ({ sessionId }) => {
+    const agent = ctx.root.get('agents').get(sessionId)
+    agent.status = 'running'
+    const idle = Promise.withResolvers()
+    agent.whenIdle = () => idle.promise
+    agent.cancel = cause => { causes.push(cause); agent.status = 'idle'; idle.resolve() }
+    return { ok: true }
+  }
+  const events = []
+  await handlers.runTurn({ session_id: 'cr_' + 'f'.repeat(32), turn_id: 'slow', message: 'slow', timeout_seconds: 0.05 },
+    event => events.push(event))
+  assert.deepEqual(causes, [{ kind: 'hook', reason: 'colabreel-turn-timeout' }])
+  assert.equal(events.at(-1).code, 'turn_timeout')
+})
+
+test('every agent.cancel() call passes a cause DSH can persist', () => {
+  // DSH writes turn/end reason:null for unknown kinds, which breaks session history loading.
+  const allowed = new Set(['user', 'parent', 'hook', 'disposed'])
+  assert.ok(allowed.has(TURN_TIMEOUT_CANCEL.kind) && TURN_TIMEOUT_CANCEL.reason)
+  const libDir = new URL('../lib/', import.meta.url)
+  let calls = 0
+  for (const name of readdirSync(libDir).filter(n => n.endsWith('.mjs'))) {
+    const src = readFileSync(new URL(name, libDir), 'utf8')
+    for (const m of src.matchAll(/\.cancel\??\.?\(([^)]*)\)/g)) {
+      const arg = m[1].trim()
+      calls += 1
+      if (arg === 'TURN_TIMEOUT_CANCEL') continue
+      const kind = /^\{\s*kind:\s*'([a-z-]+)'/.exec(arg)?.[1]
+      assert.ok(kind && allowed.has(kind), `${name}: agent.cancel(${arg}) must use kind user|parent|hook|disposed`)
+      if (kind === 'hook') assert.match(arg, /reason:\s*'/, `${name}: hook cancel needs a reason`)
+    }
+  }
+  assert.ok(calls >= 4)
 })
