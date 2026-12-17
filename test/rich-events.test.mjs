@@ -255,6 +255,58 @@ test('rich DSH 0.3.0-rc.3 events: text_delta, thinking_delta/thinking, assistant
   const errEvents = []
   await handlers.runTurn({ session_id: sid, turn_id: 'rich-err', message: 'retry' }, (ev) => errEvents.push(ev))
   assert.deepEqual(errEvents.at(-1), { type: 'error', code: 'model_error', message: 'Upstream 429 quota exceeded' })
+
+  // Verify multiple reasoning blocks in one attempt deduplicate by block index, AND flushing pendingAnswer on hasToolCalls clears answer.
+  sc.prompt = async ({ sessionId }) => {
+    const agent = ctx.agents.get(sessionId)
+    await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: 'att-multi', revision: 1, turn: 2, step: 1 } })
+    // Index 0 streams via reasoning-delta; index 2 is NOT streamed and arrives in assistant/message.
+    await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'chunk', attemptId: 'att-multi', revision: 1, index: 0, chunk: { type: 'reasoning-delta', index: 0, text: 'first thought' } } })
+    await ctx.emit('session/event', { id: sessionId }, {
+      type: 'assistant/message',
+      data: {
+        turn: 2,
+        step: 1,
+        message: {
+          content: [
+            { type: 'reasoning', text: 'first thought' },
+            { type: 'text', text: 'First non-tool message' },
+            { type: 'reasoning', text: 'second thought' },
+          ],
+        },
+      },
+    })
+    await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'end', attemptId: 'att-multi', revision: 1, index: 1, outcome: { kind: 'committed', eventType: 'assistant/message', seq: 1 } } })
+    // Next message has tool-call (flushes pendingAnswer and clears answer) and ends without a follow-up assistant/message.
+    await ctx.emit('session/event', { id: sessionId }, {
+      type: 'assistant/message',
+      data: {
+        turn: 2,
+        step: 2,
+        message: {
+          content: [
+            { type: 'text', text: 'Running concluding tool' },
+            { type: 'tool-call', id: 'c-end', name: 'conclude', arguments: '{}' },
+          ],
+        },
+      },
+    })
+    await ctx.emit('session/event', { id: sessionId }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+    return { accepted: true }
+  }
+  const multiEvents = []
+  await handlers.runTurn({ session_id: sid, turn_id: 'rich-multi', message: 'multi reasoning' }, (ev) => multiEvents.push(ev))
+  assert.deepEqual(multiEvents.filter((e) => e.type === 'thinking_delta'), [
+    { type: 'thinking_delta', text: 'first thought', block_id: 'att-multi:0' },
+  ])
+  assert.deepEqual(multiEvents.filter((e) => e.type === 'thinking'), [
+    { type: 'thinking', text: 'second thought', block_id: 'att-multi:2' },
+  ])
+  assert.deepEqual(multiEvents.filter((e) => e.type === 'assistant_segment').map((e) => e.text), [
+    'First non-tool message',
+    'Running concluding tool',
+  ])
+  assert.deepEqual(multiEvents.at(-1), { type: 'done', message: '' })
 })
 
 test('idle_timeout_seconds resets on DSH activity, pauses during host approval, expires on silence, and emits periodic heartbeats', { timeout: 6000 }, async (t) => {

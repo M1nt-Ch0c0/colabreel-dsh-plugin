@@ -197,15 +197,133 @@ test('fallback HTTP control plane blocks loopback CSRF, Origin:null, spoofed Hos
     assert.deepEqual(readStoredConfig(home), { backendUrl: 'http://127.0.0.1:8787', bridgeToken: 'secret-tok' })
   }
 
-  // 11. Changing backendUrl WITH a new bridgeToken succeeds.
+  // 11. Changing backendUrl WITH a new bridgeToken succeeds (including Electron app: origin with Sec-Fetch-Site: cross-site).
   {
     const res = makeMockRes()
     await cfgRoute.handler(makeMockReq({
       method: 'POST',
-      headers: { origin: 'app://dsh', host: '127.0.0.1:4321', 'content-type': 'application/json' },
+      headers: {
+        origin: 'app://dsh',
+        host: '127.0.0.1:4321',
+        'sec-fetch-site': 'cross-site',
+        'content-type': 'application/json',
+      },
       body: JSON.stringify({ backendUrl: 'http://127.0.0.1:9876', bridgeToken: 'brand-new-tok' }),
     }), res)
     assert.equal(res.out.status, 200)
     assert.deepEqual(readStoredConfig(home), { backendUrl: 'http://127.0.0.1:9876', bridgeToken: 'brand-new-tok' })
   }
+
+  // 12. Fallback GET with DNS-rebound Host header (without Origin) is rejected (403).
+  {
+    const res = makeMockRes()
+    await statusRoute.handler(makeMockReq({
+      method: 'GET',
+      headers: { host: 'evil.example:4321' },
+    }), res)
+    assert.equal(res.out.status, 403)
+  }
+
+  // 13. Fallback GET with valid loopback Host header succeeds (200).
+  {
+    const res = makeMockRes()
+    await statusRoute.handler(makeMockReq({
+      method: 'GET',
+      headers: { host: 'localhost:4321' },
+    }), res)
+    assert.equal(res.out.status, 200)
+  }
 })
+
+test('HTTP control plane allows HTTPS reverse-proxy owner requests and 0.0.0.0 / :: wildcard bind loopback origins', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-proxy-bind-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  writeStoredConfig({ backendUrl: 'http://127.0.0.1:8787', bridgeToken: 'tok-1' }, home)
+
+  class InertWs {
+    constructor() { this.readyState = 0 }
+    addEventListener() {}
+    close() { this.readyState = 3 }
+  }
+
+  // A. HTTPS reverse proxy (`dsh web --public-url https://dsh.example.com`) with connection.admit owner admission.
+  {
+    const routes = new Map()
+    const disposers = []
+    const services = new Map([
+      ['webServer', {
+        protocol: 'http:',
+        port: 4321,
+        getOrigin: () => 'http://127.0.0.1:4321',
+        register(route) { routes.set(route.path, route); return () => routes.delete(route.path) },
+      }],
+      ['connection', {
+        admit: () => ({ peer: { principal: { kind: 'owner' } } }),
+      }],
+      ['profileContext', { name: 'web', home }],
+      ['agents', { list: () => [], get: () => undefined }],
+    ])
+    const ctx = {
+      get: (k) => services.get(k),
+      on: () => () => {},
+      inject() {},
+      effect(setup) { disposers.push(setup()) },
+      async dispose() { for (const fn of disposers.splice(0).reverse()) await fn?.() },
+    }
+    await apply(ctx, { WebSocketImpl: InertWs })
+    t.after(() => ctx.dispose())
+
+    const res = makeMockRes()
+    await routes.get('/colabreel/api/config').handler(makeMockReq({
+      method: 'POST',
+      remoteAddress: '10.0.0.2',
+      headers: {
+        origin: 'https://dsh.example.com',
+        host: 'dsh.example.com',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ backendUrl: 'http://127.0.0.1:8787' }),
+    }), res)
+    assert.equal(res.out.status, 200)
+  }
+
+  // B. Wildcard bind (`0.0.0.0` and `[::]`) allows loopback browser origins on the matching port.
+  for (const wildcardOrigin of ['http://0.0.0.0:4321', 'http://[::]:4321']) {
+    const routes = new Map()
+    const disposers = []
+    const services = new Map([
+      ['webServer', {
+        protocol: 'http:',
+        port: 4321,
+        getOrigin: () => wildcardOrigin,
+        register(route) { routes.set(route.path, route); return () => routes.delete(route.path) },
+      }],
+      ['profileContext', { name: 'web', home }],
+      ['agents', { list: () => [], get: () => undefined }],
+    ])
+    const ctx = {
+      get: (k) => services.get(k),
+      on: () => () => {},
+      inject() {},
+      effect(setup) { disposers.push(setup()) },
+      async dispose() { for (const fn of disposers.splice(0).reverse()) await fn?.() },
+    }
+    await apply(ctx, { WebSocketImpl: InertWs })
+    t.after(() => ctx.dispose())
+
+    const res = makeMockRes()
+    await routes.get('/colabreel/api/config').handler(makeMockReq({
+      method: 'POST',
+      remoteAddress: '127.0.0.1',
+      headers: {
+        origin: 'http://127.0.0.1:4321',
+        host: '127.0.0.1:4321',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ backendUrl: 'http://127.0.0.1:8787' }),
+    }), res)
+    assert.equal(res.out.status, 200, `wildcard origin ${wildcardOrigin} must accept loopback Origin`)
+  }
+})
+

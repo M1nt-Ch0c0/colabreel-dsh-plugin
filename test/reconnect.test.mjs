@@ -429,23 +429,44 @@ test('4401 close and hello_ack ok:false enter terminal auth_error without reconn
     client.dispose()
   }
 
-  // 3. Exception inside open handler closes/unbinds socket and schedules exactly one reconnect.
+  // 3. Exception inside open handler (even with >123 UTF-8 byte error reason) closes/unbinds socket and schedules exactly one reconnect.
   {
     let attempts = 0
+    const longErr = '状态构建失败：' + '中文错误详情'.repeat(20)
+    assert.ok(Buffer.byteLength(longErr, 'utf8') > 123)
+    const openedSockets = []
+    const origNextHello = srv.nextHello.bind(srv)
+    const states = []
     const client = new ColabReelBridgeClient(
       {
         buildStatus: async () => {
           attempts += 1
-          if (attempts === 1) throw new Error('status build boom')
+          if (attempts === 1) throw new Error(longErr)
           return { ready: true, host_profile: 'web' }
         },
       },
-      { pluginConfig: { backendUrl: url, bridgeToken: 'tok-open' }, backoffMs: [30] },
+      {
+        pluginConfig: { backendUrl: url, bridgeToken: 'tok-open' },
+        backoffMs: [30],
+        onStateChange: (s) => states.push(s),
+      },
     )
     t.after(() => client.dispose())
+    // Wrap WebSocketImpl so we can observe the first underlying socket's readyState closing.
+    const NativeWs = globalThis.WebSocket
+    client.WebSocketImpl = class TrackedWs extends NativeWs {
+      constructor(target) {
+        super(target)
+        openedSockets.push(this)
+      }
+    }
     client.start()
-    const { conn } = await srv.nextHello()
+    const { conn } = await origNextHello()
     assert.equal(attempts, 2)
+    assert.ok(openedSockets.length >= 2)
+    // First socket must be closing/closed despite the >123-byte close reason.
+    assert.ok(openedSockets[0].readyState === 2 || openedSockets[0].readyState === 3)
+    assert.ok(states.some((s) => s.state === 'reconnecting' && s.lastError === longErr))
     conn.send({ type: 'hello_ack', ok: true })
     conn.send({ type: 'ping', ts: 3 })
     await conn.nextMessage()
