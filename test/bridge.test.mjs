@@ -1247,3 +1247,104 @@ test('every agent.cancel() call passes a cause DSH can persist', () => {
   }
   assert.ok(calls >= 4)
 })
+
+test('forkSession forks a bridge-owned DSH session, claims ownership, mounts tools, and enforces boundaries', { timeout: 5000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-fork-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeFakeCtx(home)
+  const handlers = createHandlers(ctx)
+  t.after(() => handlers.dispose())
+  const sc = ctx.root.get('sessionController')
+
+  // Without sc.fork, buildStatus reports session_fork: false and forkSession returns 501 unsupported.
+  assert.equal((await handlers.buildStatus()).session_fork, false)
+  const unsupported = await handlers.forkSession({ session_id: 'wr_oldrun01' })
+  assert.equal(unsupported.ok, false)
+  assert.equal(unsupported.status, 501)
+  assert.equal(unsupported.code, 'unsupported')
+
+  // Install a realistic DSH sc.fork implementation returning a generated `session-<uuid>` child.
+  const forkCalls = []
+  let childSeq = 0
+  sc.fork = async ({ sessionId, atSeq }) => {
+    forkCalls.push({ sessionId, atSeq })
+    if (!ctx.root.get('agents').get(sessionId)) {
+      throw Object.assign(new Error(`session "${sessionId}" not found`), { code: 'session/not-found' })
+    }
+    if (atSeq === 999) {
+      throw Object.assign(new Error('no completed turn'), { code: 'session/fork-unavailable' })
+    }
+    childSeq += 1
+    const childId = `session-fork-${childSeq}`
+    const child = ctx.newAgent(childId, 'standard', 1700000100 + childSeq)
+    await ctx.emit('agent/created', { agent: child, source: 'startup' })
+    return { sessionId: childId }
+  }
+  assert.equal((await handlers.buildStatus()).session_fork, true)
+
+  // Seed a bridge-owned session via runTurn and a native non-bridge session directly.
+  const sourceId = 'wr_lighthouse01'
+  await handlers.runTurn({ session_id: sourceId, turn_id: 't1', message: 'build space workflow' }, () => {})
+  ctx.newAgent('native-dsh-chat', 'standard', 1700000050)
+
+  // Security: native DSH session cannot be forked over the bridge.
+  const denied = await handlers.forkSession({ session_id: 'native-dsh-chat' })
+  assert.equal(denied.ok, false)
+  assert.equal(denied.status, 403)
+  assert.equal(denied.code, 'invalid_argument')
+  assert.equal(forkCalls.length, 0)
+
+  // Busy source session is rejected with 409 busy.
+  const sourceAgent = ctx.root.get('agents').get(sourceId)
+  sourceAgent.status = 'running'
+  const busyRes = await handlers.forkSession({ session_id: sourceId })
+  assert.equal(busyRes.ok, false)
+  assert.equal(busyRes.status, 409)
+  assert.equal(busyRes.code, 'busy')
+  sourceAgent.status = 'idle'
+
+  // DSH session/fork-unavailable maps to 409 fork_unavailable.
+  const unavail = await handlers.forkSession({ session_id: sourceId, at_seq: 999 })
+  assert.equal(unavail.ok, false)
+  assert.equal(unavail.status, 409)
+  assert.equal(unavail.code, 'fork_unavailable')
+
+  // Happy path: fork bridge-owned session -> claims marker, mounts studio tools, reusable on next turn.
+  const forked = await handlers.forkSession({ session_id: sourceId })
+  assert.equal(forked.ok, true)
+  assert.equal(forked.status, 200)
+  assert.equal(forked.data.session_id, 'session-fork-1')
+  assert.equal(forked.data.source_session_id, sourceId)
+  const childAgent = ctx.root.get('agents').get('session-fork-1')
+  assert.ok(childAgent.tools.size > 0, 'forked session must mount studio tools')
+  assert.ok(childAgent.contexts.has('colabreel:studio'), 'forked session must mount studio context')
+  assert.equal(await handlers.sessions.canForget('session-fork-1'), true)
+
+  // Subsequent turn on the forked session reuses it cleanly without creating a new session.
+  const turnEvents = []
+  const turnRes = await handlers.runTurn({ session_id: 'session-fork-1', turn_id: 't2', message: 'edit shot 5' }, e => turnEvents.push(e))
+  assert.equal(turnRes.ok, true)
+  assert.equal(turnEvents.find(e => e.type === 'session')?.state, 'reused')
+
+  // WebSocket bridge routes op="fork" to handlers.forkSession.
+  const srv = startMockColabServer('tok-fork')
+  const url = await srv.listen()
+  t.after(() => srv.close())
+  const client = new ColabReelBridgeClient(handlers, {
+    pluginConfig: { backendUrl: url, bridgeToken: 'tok-fork' },
+    dshHome: home,
+  })
+  t.after(() => client.dispose())
+  const helloP = srv.nextHello()
+  client.start()
+  const { conn, hello } = await helloP
+  assert.equal(hello.status.session_fork, true)
+  await acknowledgeHost(conn)
+  conn.send({ type: 'request', req_id: 'req-fork-1', op: 'fork', payload: { session_id: sourceId } })
+  const wsResp = await conn.nextMessage()
+  assert.equal(wsResp.type, 'response')
+  assert.equal(wsResp.req_id, 'req-fork-1')
+  assert.equal(wsResp.ok, true)
+  assert.equal(wsResp.data.session_id, 'session-fork-2')
+  assert.equal(await handlers.sessions.canForget('session-fork-2'), true)
+})
