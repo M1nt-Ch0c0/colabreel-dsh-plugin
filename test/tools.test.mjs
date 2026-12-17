@@ -141,3 +141,87 @@ test('client.js summary label matches package.json version (checked again by the
   assert.ok(labels.length > 0, 'client.js summary label not found')
   assert.deepEqual([...new Set(labels)], [pkg.version])
 })
+
+test('tool.bridge metadata drives timeout/image_blocks/watch_timeout_arg, is stripped before register, and render survives invalid JSON', async (t) => {
+  const bus = getBridgeBus()
+  const prevRemote = bus.remoteTools
+  t.after(() => { bus.remoteTools = prevRemote })
+
+  const customTools = [
+    {
+      name: 'studio_custom_media',
+      description: 'custom image-bearing tool',
+      parameters: { type: 'object', properties: { wait_ms: { type: 'integer' } } },
+      bridge: { timeout_ms: 42_000, image_blocks: true, watch_timeout_arg: 'wait_ms' },
+    },
+    {
+      name: 'studio_no_watch',
+      description: 'custom tool disabling watch_timeout_arg',
+      parameters: { type: 'object', properties: { timeout_ms: { type: 'integer' } } },
+      bridge: { timeout_ms: 15_000, watch_timeout_arg: false },
+    },
+  ]
+  assert.equal(bus.setRemoteTools(customTools), true)
+
+  const timeouts = []
+  const attachment = { attachmentId: 'bridge-cap-img' }
+  t.mock.method(bus, 'callStudio', async (_path, body, _signal, timeoutMs) => {
+    timeouts.push([body.name, timeoutMs])
+    if (body.name === 'studio_custom_media') {
+      return { ok: true, images: [{ label: 'Frame', data_b64: 'iVBORw0KGgo=' }] }
+    }
+    return { ok: true }
+  })
+
+  const registered = new Map()
+  apply({
+    root: { get: (k) => (k === 'attachments' ? { saveImage: async () => attachment } : undefined) },
+    tools: { register: (tool) => registered.set(tool.name, tool) },
+  })
+
+  // `bridge` metadata must be stripped before ctx.tools.register().
+  assert.equal('bridge' in registered.get('studio_custom_media'), false)
+  assert.equal('bridge' in registered.get('studio_no_watch'), false)
+
+  // Custom image_blocks unpacks images and watch_timeout_arg extends timeout above base timeout_ms.
+  const customTool = registered.get('studio_custom_media')
+  const raw = await customTool.execute({ wait_ms: 50_000 }, { agent: { id: 's-cap' } })
+  const rendered = customTool.output.render({}, raw)
+  assert.equal(rendered.length, 3)
+  assert.deepEqual(JSON.parse(rendered[0].text), { ok: true })
+  assert.deepEqual(rendered[1], { type: 'text', text: 'Frame' })
+  assert.deepEqual(rendered[2], { type: 'image', attachment })
+
+  // Malformed non-JSON output never throws in render().
+  assert.deepEqual(customTool.output.render({}, '{not-valid-json'), [{ type: 'text', text: '{not-valid-json' }])
+
+  // watch_timeout_arg: false ignores args.timeout_ms and keeps base timeout_ms.
+  await registered.get('studio_no_watch').execute({ timeout_ms: 50_000 }, { agent: { id: 's-cap' } })
+  assert.deepEqual(timeouts, [
+    ['studio_custom_media', 60_000],
+    ['studio_no_watch', 15_000],
+  ])
+})
+
+test('bundled STUDIO_TOOLS aligns with all 26 ColabReel tools and H3 skill removes duplicate references & stale metadata', async () => {
+  const { existsSync, readFileSync } = await import('node:fs')
+  assert.equal(STUDIO_TOOLS.length, 26)
+  const byName = new Map(STUDIO_TOOLS.map((item) => [item.name, item]))
+
+  assert.ok(byName.get('studio_edit_workflow').parameters.properties.operations.items.properties.op.enum.includes('set_description'))
+  assert.ok('description' in byName.get('studio_edit_workflow').parameters.properties.operations.items.properties)
+  assert.ok(byName.get('studio_get_catalog').parameters.properties.section.enum.includes('all'))
+  assert.ok('sections' in byName.get('studio_get_catalog').parameters.properties)
+  assert.deepEqual(byName.get('studio_get_catalog').parameters.required, [])
+  assert.ok('step_types' in byName.get('studio_list_nodes').parameters.properties)
+  assert.ok('detail' in byName.get('studio_list_nodes').parameters.properties)
+  assert.ok('description' in byName.get('studio_manage_template').parameters.properties)
+  assert.equal(byName.get('studio_edit_media').parameters.properties.end_s.exclusiveMinimum, 0)
+
+  assert.equal(existsSync(new URL('../skills/h3-prompt-writing/references', import.meta.url)), false)
+  const h3Skill = readFileSync(new URL('../skills/h3-prompt-writing/SKILL.md', import.meta.url), 'utf8')
+  assert.doesNotMatch(h3Skill, /openai\.yaml/)
+  assert.doesNotMatch(h3Skill, /4–15 seconds/)
+  assert.match(h3Skill, /124–345/)
+})
+

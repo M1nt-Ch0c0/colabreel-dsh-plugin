@@ -1079,7 +1079,7 @@ test('reconnecting to an older host without tools clears remoteTools and refresh
   // Track a managed idle agent scope mounted with the remote tools.
   const mounted = []
   const fakeCtx = makeFakeCtx(home)
-  const sessions = new BridgeSessions(fakeCtx, join(home, 'sessions'), join(home, 'skills'))
+  const sessions = new BridgeSessions(fakeCtx, join(home, 'skills'))
   t.after(() => sessions.dispose())
   const agent = {
     id: 'sess-fallback-1',
@@ -1128,7 +1128,7 @@ test('concurrent refreshTools and restore serialize scope replacement without le
   })
 
   const fakeCtx = makeFakeCtx(home)
-  const sessions = new BridgeSessions(fakeCtx, join(home, 'sessions'), join(home, 'skills'))
+  const sessions = new BridgeSessions(fakeCtx, join(home, 'skills'))
   t.after(() => sessions.dispose())
 
   let releaseFirstDispose
