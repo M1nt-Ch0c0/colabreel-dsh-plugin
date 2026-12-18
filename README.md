@@ -44,7 +44,7 @@ A profile that was running during installation can show the settings panel befor
 
 ### Answering questions in the workbench
 
-In a paired chat, the assistant can ask for a choice, several choices, or a written answer. Submitting or skipping a question continues the same DSH turn. Turn timeouts pause while a question or native host approval (`intent` / tool approval) is open, and host approvals emit `host_approval` status events to the workbench. Stopping the turn or disconnecting beyond the grace period closes the question cleanly. Native DSH chats, approvals, and plan reviews use the host interface.
+In a paired chat, the assistant can ask for a choice, several choices, or a written answer. Submitting or skipping a question continues the same DSH turn. Interactive questions and `host_approval` banners also stream during autonomous `/goal` continuation rounds and DSH Desktop/Web turns on bridge-owned sessions while the bridge is connected, falling back to native DSH UI automatically when offline. Turn timeouts pause while a question or native host approval (`intent` / tool approval) is open, and host approvals emit `host_approval` status events to the workbench. Stopping the turn or disconnecting beyond the grace period closes the question cleanly. Native DSH chats, approvals, and plan reviews use the host interface.
 
 Interactive forms require a ColabReel server that sends `interactive_questions: true` on foreground turns. Background writing and older servers use text clarifications. Updating both components and reloading the plugin enables the forms. Studio resumes its own archived sessions when possible and reports an archive or block that still prevents a turn from continuing.
 

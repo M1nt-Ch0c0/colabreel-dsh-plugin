@@ -6,11 +6,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
+import { ColabReelBridgeClient } from '../lib/bridge-client.mjs'
 import { BridgeSessions } from '../lib/bridge-sessions.mjs'
 import { writeStoredConfig } from '../lib/config.mjs'
 import { createHandlers } from '../lib/handlers.mjs'
 import { apply } from '../lib/index.mjs'
-import { getBridgeBus, getTurnEpoch } from '../lib/shared.mjs'
+import { getBridgeBus, getSessionTurnEpochs, getTurnEpoch } from '../lib/shared.mjs'
 
 const HEX32_RE = /^[a-f0-9]{32}$/
 
@@ -1116,3 +1117,553 @@ test('7. End-to-end apply(ctx) + reverse WebSocket streams host_turn frames, exe
   assert.deepEqual(doneFrame.event, { type: 'done', message: '自动目标完成。' })
   assert.equal(getTurnEpoch(sid), 2, 'observed host_turn end must also increment turnEpochs')
 })
+
+function startMiniBridgeServer() {
+  const sockets = new Set()
+  const server = createServer()
+  const helloQueue = []
+  const helloWaiters = []
+  const makeWsFrame = (text) => {
+    const payload = Buffer.from(text, 'utf8')
+    if (payload.length < 126) return Buffer.concat([Buffer.from([0x81, payload.length]), payload])
+    const hdr = Buffer.alloc(4)
+    hdr[0] = 0x81
+    hdr[1] = 126
+    hdr.writeUInt16BE(payload.length, 2)
+    return Buffer.concat([hdr, payload])
+  }
+  server.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key']
+    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    )
+    sockets.add(socket)
+    let buf = Buffer.alloc(0)
+    const conn = {
+      messages: [],
+      waiters: [],
+      send: (obj) => socket.write(makeWsFrame(JSON.stringify(obj))),
+      destroy: () => socket.destroy(),
+      nextMessage() {
+        if (this.messages.length > 0) return Promise.resolve(this.messages.shift())
+        return new Promise((r) => this.waiters.push(r))
+      },
+    }
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      while (buf.length >= 2) {
+        const opcode = buf[0] & 0x0f
+        const masked = (buf[1] & 0x80) !== 0
+        let len = buf[1] & 0x7f
+        let pos = 2
+        if (len === 126) {
+          if (buf.length < 4) break
+          len = buf.readUInt16BE(2)
+          pos = 4
+        }
+        const maskLen = masked ? 4 : 0
+        if (buf.length < pos + maskLen + len) break
+        const mask = masked ? buf.subarray(pos, pos + 4) : null
+        const data = Buffer.from(buf.subarray(pos + maskLen, pos + maskLen + len))
+        if (mask) {
+          for (let i = 0; i < data.length; i += 1) data[i] ^= mask[i % 4]
+        }
+        buf = buf.subarray(pos + maskLen + len)
+        if (opcode === 0x8) {
+          socket.end()
+          continue
+        }
+        if (opcode !== 0x1) continue
+        const msg = JSON.parse(data.toString('utf8'))
+        if (msg.type === 'hello') {
+          const item = { hello: msg, conn }
+          if (helloWaiters.length > 0) helloWaiters.shift()(item)
+          else helloQueue.push(item)
+          continue
+        }
+        if (conn.waiters.length > 0) conn.waiters.shift()(msg)
+        else conn.messages.push(msg)
+      }
+    })
+    socket.on('close', () => sockets.delete(socket))
+  })
+  return {
+    async listen() {
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      return `http://127.0.0.1:${server.address().port}`
+    },
+    nextHello() {
+      if (helloQueue.length > 0) return Promise.resolve(helloQueue.shift())
+      return new Promise((r) => helloWaiters.push(r))
+    },
+    async close() {
+      for (const s of sockets) s.destroy()
+      await new Promise((r) => server.close(r))
+    },
+  }
+}
+
+test('8. Offline ColabReelBridgeClient (connecting/reconnecting with reconnectGraceMs=20000) delegates ask_user_question to native DSH next() without hanging', { timeout: 6000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-obs-offline-client-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+
+  // Bind and immediately close an ephemeral server to get a guaranteed unreachable localhost port.
+  const closedSrv = createServer()
+  await new Promise((r) => closedSrv.listen(0, '127.0.0.1', r))
+  const unreachableUrl = `http://127.0.0.1:${closedSrv.address().port}`
+  await new Promise((r) => closedSrv.close(r))
+
+  const ctx = makeObserverTestCtx(home)
+  let waitAttached = false
+  ctx.services.set('userQuestions', {
+    async *attachWait() {
+      waitAttached = true
+      yield { remainingMs: 5000 }
+    },
+  })
+  const handlers = createHandlers(ctx, { heartbeatIntervalMs: 0 })
+  const client = new ColabReelBridgeClient(handlers, {
+    pluginConfig: { backendUrl: unreachableUrl, bridgeToken: 'offline-tok' },
+    dshHome: home,
+    reconnectGraceMs: 20000,
+    backoffMs: [40],
+  })
+  t.after(async () => {
+    client.dispose()
+    await handlers.dispose()
+  })
+
+  // Seed owned session, then start client against unreachable server so state is connecting/reconnecting!
+  const sid = 'wr_offline_desktop_q'
+  const agent = ctx.newAgent(sid, 'standard', 1700888001)
+  handlers.sessions.remember(agent)
+  await handlers.sessions.restore(agent)
+
+  client.start()
+  await delay(60)
+  assert.equal(client.connected, false)
+  assert.ok(client.state === 'connecting' || client.state === 'reconnecting')
+
+  await ctx.emit('session/event', agent.session, { type: 'turn/start', data: { turn: 1 } })
+  await ctx.emit('session/event', agent.session, {
+    type: 'user/message',
+    surfaceOp: 'append',
+    data: { role: 'user', content: [{ type: 'text', text: 'Offline desktop question' }], source: { kind: 'user' } },
+  })
+  const res = await ctx.ask({
+    agent,
+    questions: [{ id: 'q-off', question: 'Should go native?', options: [{ label: 'Yes' }] }],
+    wait: { timed: true, callId: 'call-off-1' },
+  })
+  assert.equal(res, 'native', 'offline reconnecting client MUST delegate to native DSH next()')
+  assert.equal(waitAttached, false, 'offline client must not claim timed wait')
+  await ctx.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+})
+
+test('9. Mid-question WS disconnect during host_turn aborts intercepted question with ASK_ABORTED on grace expiry, unconfirmed hello_ack, or maxBufferedHostTurns eviction', { timeout: 8000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-obs-midq-drop-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const keepAlive = setInterval(() => {}, 1000)
+  t.after(() => clearInterval(keepAlive))
+
+  const srv = startMiniBridgeServer()
+  const url = await srv.listen()
+  t.after(() => srv.close())
+
+  // Part A: Grace timeout expiry aborts pending host_turn question with ASK_ABORTED and releases attachWait claim.
+  {
+    const ctx = makeObserverTestCtx(home)
+    let claimReleased = false
+    ctx.services.set('userQuestions', {
+      async *attachWait(_agent, _callId, signal) {
+        try {
+          yield { remainingMs: 5000 }
+          await new Promise((r) => signal.addEventListener('abort', r, { once: true }))
+        } finally {
+          claimReleased = true
+        }
+      },
+    })
+    const handlers = createHandlers(ctx, { heartbeatIntervalMs: 0 })
+    const client = new ColabReelBridgeClient(handlers, {
+      pluginConfig: { backendUrl: url, bridgeToken: 'tok-midq-grace' },
+      dshHome: home,
+      reconnectGraceMs: 65,
+      backoffMs: [600],
+    })
+    t.after(async () => {
+      client.dispose()
+      await handlers.dispose()
+    })
+
+    client.start()
+    const { conn: c1 } = await srv.nextHello()
+    c1.send({ type: 'hello_ack', ok: true })
+    c1.send({ type: 'ping', ts: 1 })
+    await c1.nextMessage()
+
+    const sid = 'wr_midq_grace'
+    const agent = ctx.newAgent(sid, 'standard', 1700888010)
+    handlers.sessions.remember(agent)
+    await handlers.sessions.restore(agent)
+
+    await ctx.emit('session/event', agent.session, { type: 'turn/start', data: { turn: 1 } })
+    await ctx.emit('session/event', agent.session, {
+      type: 'user/message',
+      surfaceOp: 'append',
+      data: { role: 'user', content: [{ type: 'text', text: '<goal_round/>' }], source: { kind: 'goal', round: 1 } },
+    })
+    assert.equal((await c1.nextMessage()).event.type, 'started')
+
+    const askP = ctx.ask({
+      agent,
+      questions: [{ id: 'q1', question: 'Pick style', options: [{ label: 'Film' }] }],
+      wait: { timed: true, callId: 'call-mid-1' },
+    })
+    const qMsg = await c1.nextMessage()
+    assert.equal(qMsg.event.type, 'question')
+
+    // Disconnect WS and let grace period expire without reconnecting.
+    const rejectP = assert.rejects(askP, { name: 'UserQuestionError', code: 'ASK_ABORTED' })
+    c1.destroy()
+    await rejectP
+    assert.equal(claimReleased, true, 'attachWait claim must be released on grace drop')
+    assert.equal(client.activeHostTurns.size, 0)
+    await ctx.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    client.dispose()
+    await handlers.dispose()
+  }
+
+  // Part B: Reconnect hello_ack omitting the host_turn (server restarted) aborts pending question immediately,
+  //         and maxBufferedHostTurns caps offline activeHostTurns growth.
+  {
+    const ctx = makeObserverTestCtx(home)
+    const handlers = createHandlers(ctx, { heartbeatIntervalMs: 0 })
+    const client = new ColabReelBridgeClient(handlers, {
+      pluginConfig: { backendUrl: url, bridgeToken: 'tok-midq-unconfirmed' },
+      dshHome: home,
+      reconnectGraceMs: 3000,
+      backoffMs: [25],
+      maxBufferedHostTurns: 4,
+    })
+    t.after(async () => {
+      client.dispose()
+      await handlers.dispose()
+    })
+
+    client.start()
+    const { conn: c1 } = await srv.nextHello()
+    c1.send({ type: 'hello_ack', ok: true })
+    c1.send({ type: 'ping', ts: 2 })
+    await c1.nextMessage()
+
+    const sid = 'wr_midq_restart'
+    const agent = ctx.newAgent(sid, 'standard', 1700888020)
+    handlers.sessions.remember(agent)
+    await handlers.sessions.restore(agent)
+
+    await ctx.emit('session/event', agent.session, { type: 'turn/start', data: { turn: 1 } })
+    await ctx.emit('session/event', agent.session, {
+      type: 'user/message',
+      surfaceOp: 'append',
+      data: { role: 'user', content: [{ type: 'text', text: '<goal_round/>' }], source: { kind: 'goal', round: 1 } },
+    })
+    assert.equal((await c1.nextMessage()).event.type, 'started')
+
+    const askP = ctx.ask({
+      agent,
+      questions: [{ id: 'q2', question: 'Pick ratio', options: [{ label: '16:9' }] }],
+    })
+    assert.equal((await c1.nextMessage()).event.type, 'question')
+
+    const rejectP = assert.rejects(askP, { name: 'UserQuestionError', code: 'ASK_ABORTED' })
+    c1.destroy()
+    const { conn: c2 } = await srv.nextHello()
+    // Server restarted -> omits active_host_turns!
+    c2.send({ type: 'hello_ack', ok: true, active_host_turns: [] })
+    await rejectP
+    assert.equal(client.activeHostTurns.size, 0)
+    await ctx.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+
+    // Verify maxBufferedHostTurns=4 bounds offline turn entries strictly <= 4.
+    c2.destroy()
+    await delay(10)
+    for (let i = 0; i < 9; i += 1) {
+      const tid = i.toString(16).padStart(32, '0')
+      client.sendHostTurnEvent(`wr_cap_${i}`, tid, 0, { type: 'started', user: 'hi', origin: 'host', model: 'm' })
+      client.sendHostTurnEvent(`wr_cap_${i}`, tid, 1, { type: 'done', message: 'ok' })
+    }
+    assert.equal(client.activeHostTurns.size, 4, 'activeHostTurns must be strictly bounded by maxBufferedHostTurns')
+    client.dispose()
+    await handlers.dispose()
+  }
+})
+
+test('10. op:"forget" during an active host_turn purges client.activeHostTurns, aborts open questions, disposes scopes, and keeps turnEpochs === 0 across dying turn/end', { timeout: 6000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-obs-forget-race-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+
+  const srv = startMiniBridgeServer()
+  const backendUrl = await srv.listen()
+  t.after(() => srv.close())
+
+  writeStoredConfig({ backendUrl, bridgeToken: 'tok-forget-race' }, home)
+  const ctx = makeObserverTestCtx(home)
+  await apply(ctx, { heartbeatIntervalMs: 0 })
+  t.after(() => ctx.dispose())
+
+  const { conn } = await srv.nextHello()
+  conn.send({ type: 'hello_ack', ok: true })
+  conn.send({ type: 'ping', ts: 1 })
+  await conn.nextMessage()
+
+  const sid = 'wr_forget_active_host'
+  // Seed Turn 1 via Studio op:'turn' so turnEpochs becomes 1.
+  ctx.services.get('sessionController').prompt = async ({ sessionId, requestId }) => {
+    const agent = ctx.agents.get(sessionId)
+    await ctx.emit('session/event', agent.session, { type: 'turn/start', data: { turn: 1 } })
+    await ctx.emit('session/event', agent.session, {
+      type: 'user/message',
+      surfaceOp: 'append',
+      data: { role: 'user', content: [{ type: 'text', text: 'seed' }], source: { kind: 'user', rpcId: requestId } },
+    })
+    await ctx.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    return { accepted: true }
+  }
+  conn.send({ type: 'request', req_id: 'r-seed', op: 'turn', payload: { session_id: sid, turn_id: '7'.repeat(32), message: 'seed' } })
+  while ((await conn.nextMessage()).type !== 'response') { /* drain */ }
+  assert.equal(getTurnEpoch(sid), 1)
+
+  const agent = ctx.agents.get(sid)
+  const client = getBridgeBus().activeClient
+  assert.ok(client)
+
+  // Start an observed `/goal` round with an open question, and delay cancel -> turn/end inside forgetSession!
+  agent.setRunning()
+  agent.cancel = (cause) => {
+    agent.cancelCauses.push(cause)
+    setTimeout(async () => {
+      // Fires DURING forgetSession's `await agent.whenIdle()`! Must NOT resurrect turnEpochs or SessionObserver!
+      await ctx.emit('session/event', agent.session, {
+        type: 'turn/end',
+        data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+      })
+      await ctx.emit('session/event', agent.session, {
+        type: 'command/run',
+        data: { commandId: 'dying-cmd', name: 'compact', args: '' },
+      })
+      await ctx.emit('session/event', agent.session, {
+        type: 'command/done',
+        data: { commandId: 'dying-cmd', kind: 'success', text: 'should not project' },
+      })
+      agent.setIdle()
+    }, 25)
+  }
+
+  await ctx.emit('session/event', agent.session, { type: 'turn/start', data: { turn: 2 } })
+  await ctx.emit('session/event', agent.session, {
+    type: 'user/message',
+    surfaceOp: 'append',
+    data: { role: 'user', content: [{ type: 'text', text: '<goal_round/>' }], source: { kind: 'goal', round: 1 } },
+  })
+  assert.equal((await conn.nextMessage()).event.type, 'started')
+  assert.equal(client.activeHostTurns.size, 1)
+
+  const askP = ctx.ask({
+    agent,
+    questions: [{ id: 'qf', question: 'Open during forget', options: [{ label: 'A' }] }],
+  })
+  assert.equal((await conn.nextMessage()).event.type, 'question')
+  const askRejected = assert.rejects(askP, { code: 'ASK_ABORTED' })
+
+  conn.send({ type: 'request', req_id: 'r-forget', op: 'forget', payload: { session_id: sid } })
+  await askRejected
+
+  // Drain until `r-forget` response (question_resolved cancellation frame may precede response).
+  let forgetResp = null
+  while (!forgetResp) {
+    const msg = await conn.nextMessage()
+    if (msg.type === 'response' && msg.req_id === 'r-forget') forgetResp = msg
+  }
+  assert.equal(forgetResp.ok, true)
+  assert.equal(client.activeHostTurns.size, 0, 'forgetSession must purge client.activeHostTurns without leak')
+  assert.equal(getSessionTurnEpochs().has(sid), false, 'dying turn/end must not resurrect turnEpochs')
+  assert.equal(getTurnEpoch(sid), 0)
+  assert.equal(agent.tools.size, 0, 'BridgeSessions.forget must dispose mounted studio scope even without agent/disposed')
+})
+
+test('11. Foreign agent/inbox/spliced ahead of sc.prompt admission (and async chatImages pre-admission) projects foreign turn via SessionObserver while Studio turn keeps its own output & question binding', { timeout: 6000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-obs-inbox-race-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeObserverTestCtx(home)
+
+  const hostFrames = []
+  const handlers = createHandlers(ctx, {
+    heartbeatIntervalMs: 0,
+    onHostTurn: (sessionId, turnId, seq, event) => {
+      hostFrames.push({ sessionId, turnId, seq, event })
+    },
+  })
+  t.after(() => handlers.dispose())
+
+  const sid = 'wr_inbox_race'
+  await handlers.runTurn({ session_id: sid, turn_id: '8'.repeat(32), message: 'seed' }, () => {})
+  const agent = ctx.agents.get(sid)
+
+  // Slow async `attachments.saveImage` during which a Desktop turn runs BEFORE Studio's prompt is even submitted,
+  // AND THEN inside `sc.prompt`, another foreign message splices `next-turn` ahead of Studio's `requestId`!
+  ctx.services.set('attachments', {
+    async saveImage() {
+      // Desktop Turn A starts and finishes during `await chatImages(...)`!
+      await ctx.emit('session/event', agent.session, { type: 'turn/start', data: { turn: 2 } })
+      await ctx.emit('session/event', agent.session, {
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: { role: 'user', content: [{ type: 'text', text: '图片上传期间的桌面消息' }], source: { kind: 'user' } },
+      })
+      await ctx.emit('session/event', agent.session, {
+        type: 'assistant/message',
+        data: { turn: 2, step: 1, message: { content: '桌面消息 A 回复' } },
+      })
+      await ctx.emit('session/event', agent.session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+      return { attachmentId: 'img-race-1' }
+    },
+  })
+
+  ctx.services.get('sessionController').prompt = async ({ sessionId, requestId }) => {
+    const a = ctx.agents.get(sessionId)
+    a.setRunning()
+    queueMicrotask(async () => {
+      // 1. Foreign message B splices `next-turn` ahead of Studio's prompt admission!
+      await ctx.emit('session/event', a.session, {
+        type: 'agent/inbox/spliced',
+        data: {
+          target: 'next-turn',
+          start: 0,
+          inserted: [{
+            id: 'msg-foreign-b',
+            role: 'user',
+            content: [{ type: 'text', text: '抢先入队的桌面消息 B' }],
+            source: { kind: 'user', rpcId: 'desktop-rpc-b' },
+          }],
+        },
+      })
+      // 2. Studio's prompt finishes admission and splices behind foreign message B at index 1.
+      await ctx.emit('session/event', a.session, {
+        type: 'agent/inbox/spliced',
+        data: {
+          target: 'next-turn',
+          start: 1,
+          inserted: [{
+            id: 'msg-studio',
+            role: 'user',
+            content: [{ type: 'text', text: '工作台带图提问' }],
+            source: { kind: 'user', rpcId: requestId },
+          }],
+        },
+      })
+      // 3. Turn 3 opens for foreign message B, claims index 0, asks a question, and completes!
+      await ctx.emit('session/event', a.session, { type: 'turn/start', data: { turn: 3 } })
+      await ctx.emit('session/event', a.session, {
+        type: 'agent/inbox/spliced',
+        data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] },
+      })
+      await ctx.emit('session/event', a.session, {
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: {
+          role: 'user',
+          content: [{ type: 'text', text: '抢先入队的桌面消息 B' }],
+          source: { kind: 'user', rpcId: 'desktop-rpc-b' },
+        },
+      })
+      const foreignQ = ctx.ask({
+        agent: a,
+        questions: [{ id: 'fq', question: 'Foreign Q?', options: [{ label: 'F1' }] }],
+      })
+      await delay(5)
+      const fqFrame = hostFrames.find((f) => f.event.type === 'question')
+      assert.ok(fqFrame, 'foreign turn ahead of sc.prompt must route question to SessionObserver')
+      assert.equal(handlers.answerQuestion({
+        session_id: sessionId,
+        turn_id: fqFrame.turnId,
+        request_id: fqFrame.event.request_id,
+        answers: [{ id: 'fq', selected: ['F1'] }],
+      }).ok, true)
+      await foreignQ
+      await ctx.emit('session/event', a.session, {
+        type: 'assistant/message',
+        data: { turn: 3, step: 1, message: { content: '桌面消息 B 回复' } },
+      })
+      await ctx.emit('session/event', a.session, { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } })
+
+      // 4. Back-to-back Turn 4 opens for Studio's prompt (`requestId`), asks a Studio question, and completes!
+      await ctx.emit('session/event', a.session, { type: 'turn/start', data: { turn: 4 } })
+      await ctx.emit('session/event', a.session, {
+        type: 'agent/inbox/spliced',
+        data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] },
+      })
+      await ctx.emit('session/event', a.session, {
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: {
+          role: 'user',
+          content: [{ type: 'text', text: '工作台带图提问' }],
+          source: { kind: 'user', rpcId: requestId },
+        },
+      })
+      const studioQ = ctx.ask({
+        agent: a,
+        questions: [{ id: 'sq', question: 'Studio Q?', options: [{ label: 'S1' }] }],
+      })
+      await delay(5)
+      await studioQ
+      await ctx.emit('session/event', a.session, {
+        type: 'assistant/message',
+        data: { turn: 4, step: 1, message: { content: '工作台专属回复' } },
+      })
+      await ctx.emit('session/event', a.session, { type: 'turn/end', data: { turn: 4, reason: { kind: 'completed' } } })
+      a.setIdle()
+    })
+    return { accepted: true }
+  }
+
+  const studioTurnId = '9'.repeat(32)
+  const studioEvents = []
+  const png1x1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const res = await handlers.runTurn(
+    {
+      session_id: sid,
+      turn_id: studioTurnId,
+      message: '工作台带图提问',
+      interactive_questions: true,
+      images: [{ label: 'Ref', data_b64: png1x1 }],
+    },
+    (ev) => {
+      studioEvents.push(ev)
+      if (ev.type === 'question') {
+        assert.equal(handlers.answerQuestion({
+          session_id: sid,
+          turn_id: studioTurnId,
+          request_id: ev.request_id,
+          answers: [{ id: 'sq', selected: ['S1'] }],
+        }).ok, true)
+      }
+    },
+  )
+
+  assert.equal(res.ok, true)
+  // Studio turn MUST receive ONLY Turn 4's question & answer ('工作台专属回复')!
+  assert.ok(studioEvents.some((e) => e.type === 'question' && e.questions[0]?.id === 'sq'))
+  assert.equal(studioEvents.some((e) => e.type === 'question' && e.questions[0]?.id === 'fq'), false)
+  assert.deepEqual(studioEvents.at(-1), { type: 'done', message: '工作台专属回复' })
+
+  // SessionObserver MUST have projected BOTH foreign Turn 2 and foreign Turn 3, and NOT Studio Turn 4!
+  const hostStarts = hostFrames.filter((f) => f.event.type === 'started').map((f) => f.event.user)
+  assert.deepEqual(hostStarts, ['图片上传期间的桌面消息', '抢先入队的桌面消息 B'])
+  const hostDones = hostFrames.filter((f) => f.event.type === 'done').map((f) => f.event.message)
+  assert.deepEqual(hostDones, ['桌面消息 A 回复', '桌面消息 B 回复'])
+})
+
