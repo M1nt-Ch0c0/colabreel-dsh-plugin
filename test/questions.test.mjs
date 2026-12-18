@@ -19,7 +19,7 @@ function context() {
   return { ctx, services, listeners }
 }
 
-test('question bridge routes only its live agent and validates complete answer batches', async () => {
+test('question bridge routes only its live agent, emits host_approval for intent questions, and validates complete answer batches', async () => {
   const { ctx, listeners } = context()
   const bridge = createQuestionBridge(ctx)
   const agent = { id: 's1' }
@@ -29,9 +29,20 @@ test('question bridge routes only its live agent and validates complete answer b
   const unbind = bridge.bind(agent, 's1', 't1', ev => events.push(ev), ac.signal, n => waiting.push(n))
   const ask = listeners.get('user-questions/request')
   assert.equal(await ask({ agent: {}, questions: batch }, () => 'native'), 'native')
-  assert.equal(await ask({ agent, questions: [{ intent: { kind: 'approval' } }] }, () => 'native'), 'native')
+  assert.equal(events.length, 0)
+
+  // Intent question delegates to native DSH UI while pausing timers and emitting host_approval.
+  assert.equal(
+    await ask({ agent, questions: [{ id: 'p1', question: 'Approve bash?', intent: { kind: 'approval' } }] }, () => 'native'),
+    'native',
+  )
+  assert.deepEqual(events.slice(0, 2), [
+    { type: 'host_approval', state: 'waiting', kind: 'approval', summary: 'Approve bash?' },
+    { type: 'host_approval', state: 'resolved', kind: 'approval', summary: 'Approve bash?' },
+  ])
+
   const pending = ask({ agent, questions: batch }, () => assert.fail('owned request delegated'))
-  const frame = events[0]
+  const frame = events[2]
   assert.equal(frame.type, 'question')
   assert.equal(frame.questions[1].multi_select, true)
   const body = { session_id: 's1', turn_id: 't1', request_id: frame.request_id, answers: [
@@ -48,7 +59,7 @@ test('question bridge routes only its live agent and validates complete answer b
   assert.equal(bridge.answer(body).data.accepted, true)
   assert.equal(bridge.answer(body).code, 'question_expired')
   assert.deepEqual(await pending, { answers: body.answers })
-  assert.deepEqual(waiting, [1, 0])
+  assert.deepEqual(waiting, [1, 0, 1, 0])
   assert.equal(events.at(-1).outcome, 'answered')
   unbind()
   bridge.dispose()
@@ -106,5 +117,43 @@ test('question bridge reads userQuestions via Cordis 4.2 symbol root without acc
     session_id: 's42', turn_id: 't42', request_id: events[0].request_id, answers: [{ id: 'style', selected: ['写实'] }],
   }).ok, true)
   await pending
+  bridge.dispose()
+})
+
+test('plan-review intent pauses turn timers until next() resolves and unbind synchronously flushes pending question_resolved without duplicates', async () => {
+  const { ctx, listeners } = context()
+  const bridge = createQuestionBridge(ctx)
+  const agent = { id: 's-intent' }
+  const ac = new AbortController()
+  const events = []
+  const waiting = []
+  const unbind = bridge.bind(agent, 's-intent', 't-intent', ev => events.push(ev), ac.signal, n => waiting.push(n))
+  const ask = listeners.get('user-questions/request')
+
+  const gate = Promise.withResolvers()
+  const reviewP = ask(
+    { agent, questions: [{ id: 'plan', question: 'Review execution plan', intent: { kind: 'plan-review', approve: 'Approve' } }] },
+    () => gate.promise,
+  )
+  assert.deepEqual(events[0], { type: 'host_approval', state: 'waiting', kind: 'plan-review', summary: 'Review execution plan' })
+  assert.deepEqual(waiting, [1])
+  gate.resolve({ answers: [{ id: 'plan', selected: ['Approve'] }] })
+  await reviewP
+  assert.deepEqual(events[1], { type: 'host_approval', state: 'resolved', kind: 'plan-review', summary: 'Review execution plan' })
+  assert.deepEqual(waiting, [1, 0])
+
+  // Open a normal question, then call unbind() synchronously (simulating graceTimer exit).
+  const openP = ask({ agent, questions: [batch[0]] }, () => {})
+  const qEvent = events.find(e => e.type === 'question')
+  assert.ok(qEvent)
+  unbind()
+  // question_resolved must already be emitted synchronously before awaiting openP rejection.
+  const resolvedNow = events.filter(e => e.type === 'question_resolved')
+  assert.equal(resolvedNow.length, 1)
+  assert.equal(resolvedNow[0].request_id, qEvent.request_id)
+  assert.equal(resolvedNow[0].outcome, 'cancelled')
+  await assert.rejects(openP, { code: 'ASK_ABORTED' })
+  // No duplicate question_resolved after the rejected promise settles.
+  assert.equal(events.filter(e => e.type === 'question_resolved').length, 1)
   bridge.dispose()
 })

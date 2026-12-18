@@ -232,12 +232,12 @@
             })
           ),
           h('div', { className: 'cr-dsh-field' },
-            h('label', null, snapshot?.tokenConfigured ? '配对码（已保存，留空保留现有；修改时粘贴新配对码）' : '配对码（Bridge Token）'),
+            h('label', null, snapshot?.tokenConfigured ? '配对码（已保存，同地址留空保留现有；更改地址时需填新配对码）' : '配对码（Bridge Token）'),
             h('div', { className: 'cr-dsh-row' },
               h('input', {
                 className: 'cr-dsh-input',
                 type: showToken ? 'text' : 'password',
-                placeholder: snapshot?.tokenConfigured ? '已配置，留空保持不变' : '从 ColabReel 设置页复制配对码',
+                placeholder: snapshot?.tokenConfigured ? '已配置，同地址留空保持不变' : '从 ColabReel 设置页复制配对码',
                 value: bridgeToken,
                 onChange: (e) => setBridgeToken(e.target.value),
                 required: !snapshot?.tokenConfigured,
@@ -263,7 +263,7 @@
       }
 
       function DetailView({ view } = {}) {
-        if (view === 'summary') return h('span', null, 'ColabReel 桥接 · 1.3.1')
+        if (view === 'summary') return h('span', null, 'ColabReel 桥接 · 1.4.0')
         return h(BridgePanel)
       }
 

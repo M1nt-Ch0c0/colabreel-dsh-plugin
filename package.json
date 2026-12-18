@@ -1,6 +1,6 @@
 {
   "name": "colabreel",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "description": "DeepSeek Harness bridge plugin for ColabReel: connects Desktop & Web DSH instances over reverse WebSocket, adds Creative Studio context, tools and H3/image prompt skills to bridge-created sessions in the host's chosen mode.",
   "license": "MIT",
   "type": "module",
@@ -38,7 +38,8 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "sync:tools": "node scripts/sync-tool-schemas.mjs"
   },
   "engines": {
     "node": ">=22.0.0",
