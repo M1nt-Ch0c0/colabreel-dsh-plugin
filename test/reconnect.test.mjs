@@ -140,7 +140,7 @@ function startWsServer() {
   }
 }
 
-test('hello advertises v1.4.0 capabilities and hello_ack syncs min_plugin_version, system_prompt, and skills', { timeout: 5000 }, async (t) => {
+test('hello advertises v1.5.0 capabilities (including host_turn_stream) and hello_ack syncs min_plugin_version, system_prompt, and skills', { timeout: 5000 }, async (t) => {
   const srv = startWsServer()
   const url = await srv.listen()
   t.after(() => srv.close())
@@ -158,23 +158,25 @@ test('hello advertises v1.4.0 capabilities and hello_ack syncs min_plugin_versio
   client.start()
   const { hello, conn } = await srv.nextHello()
   assert.equal(hello.plugin_version, PLUGIN_VERSION)
-  assert.equal(PLUGIN_VERSION, '1.4.0')
+  assert.equal(PLUGIN_VERSION, '1.5.0')
   assert.deepEqual(hello.active_req_ids, [])
+  assert.deepEqual(hello.active_host_turns, [])
+  assert.equal(BRIDGE_CAPABILITIES.host_turn_stream, true)
   assert.deepEqual(hello.capabilities, BRIDGE_CAPABILITIES)
 
   const skills = [{ name: 'colabreel-workbench', description: 'Workbench skill', content: 'Always read context first.' }]
   conn.send({
     type: 'hello_ack',
     ok: true,
-    min_plugin_version: '1.4.0',
+    min_plugin_version: '1.5.0',
     system_prompt: 'Authoritative studio system prompt',
     skills,
   })
   conn.send({ type: 'ping', ts: 42 })
   assert.deepEqual(await conn.nextMessage(), { type: 'pong', ts: 42 })
 
-  assert.equal(client.minPluginVersion, '1.4.0')
-  assert.equal(client.snapshot().minPluginVersion, '1.4.0')
+  assert.equal(client.minPluginVersion, '1.5.0')
+  assert.equal(client.snapshot().minPluginVersion, '1.5.0')
   assert.equal(client.remoteSystemPrompt, 'Authoritative studio system prompt')
   assert.deepEqual(client.remoteSkills, skills)
   assert.equal(configSyncs.length, 1)
@@ -474,3 +476,171 @@ test('4401 close and hello_ack ok:false enter terminal auth_error without reconn
     client.dispose()
   }
 })
+
+test('host_turn WS buffering: mid-turn disconnect replays on hello_ack.active_host_turns, skips heartbeats, and drops unconfirmed mid-turn buffers cleanly', { timeout: 6000 }, async (t) => {
+  const srv = startWsServer()
+  const url = await srv.listen()
+  t.after(() => srv.close())
+
+  let sinkEmit = null
+  const client = new ColabReelBridgeClient(
+    {
+      buildStatus: async () => ({ ready: true, host_profile: 'desktop' }),
+      addHostTurnSink: (fn) => {
+        sinkEmit = fn
+        return () => { sinkEmit = null }
+      },
+    },
+    {
+      pluginConfig: { backendUrl: url, bridgeToken: 'tok-host-turn' },
+      reconnectGraceMs: 2000,
+      backoffMs: [30],
+    },
+  )
+  t.after(() => client.dispose())
+
+  client.start()
+  const { conn: conn1 } = await srv.nextHello()
+  conn1.send({ type: 'hello_ack', ok: true })
+  conn1.send({ type: 'ping', ts: 1 })
+  await conn1.nextMessage()
+
+  const sid = 'wr_goal_run_1'
+  const tidConfirmed = 'a'.repeat(32)
+  const tidDropped = 'b'.repeat(32)
+
+  // Both host turns emit `started` while conn1 is live.
+  sinkEmit(sid, tidConfirmed, 0, { type: 'started', user: '继续执行目标', origin: 'goal', model: 'deepseek-reasoner' })
+  sinkEmit('wr_other', tidDropped, 0, { type: 'started', user: '桌面提问', origin: 'host', model: 'deepseek-reasoner' })
+  const liveStart1 = await conn1.nextMessage()
+  const liveStart2 = await conn1.nextMessage()
+  assert.deepEqual(liveStart1, {
+    type: 'host_turn',
+    session_id: sid,
+    turn_id: tidConfirmed,
+    seq: 0,
+    event: { type: 'started', user: '继续执行目标', origin: 'goal', model: 'deepseek-reasoner' },
+  })
+  assert.equal(liveStart2.turn_id, tidDropped)
+
+  // Drop conn1 mid-turn and emit events while offline.
+  conn1.destroy()
+  await delay(20)
+
+  sinkEmit(sid, tidConfirmed, 1, { type: 'heartbeat' }) // must be skipped offline
+  sinkEmit(sid, tidConfirmed, 2, { type: 'thinking_delta', text: 'planning round 1', block_id: 'att:0' })
+  sinkEmit(sid, tidConfirmed, 3, { type: 'text_delta', text: 'editing shots', block_id: 'att:1' })
+  sinkEmit('wr_other', tidDropped, 1, { type: 'text_delta', text: 'stale-unconfirmed', block_id: 'att:0' })
+
+  const { hello: hello2, conn: conn2 } = await srv.nextHello()
+  assert.deepEqual(hello2.active_host_turns, [
+    { session_id: sid, turn_id: tidConfirmed },
+    { session_id: 'wr_other', turn_id: tidDropped },
+  ])
+
+  // Server confirms ONLY tidConfirmed in hello_ack.active_host_turns.
+  conn2.send({
+    type: 'hello_ack',
+    ok: true,
+    active_host_turns: [{ session_id: sid, turn_id: tidConfirmed }],
+  })
+
+  const replay1 = await conn2.nextMessage()
+  const replay2 = await conn2.nextMessage()
+  assert.deepEqual(replay1, {
+    type: 'host_turn',
+    session_id: sid,
+    turn_id: tidConfirmed,
+    seq: 2,
+    event: { type: 'thinking_delta', text: 'planning round 1', block_id: 'att:0' },
+  })
+  assert.deepEqual(replay2, {
+    type: 'host_turn',
+    session_id: sid,
+    turn_id: tidConfirmed,
+    seq: 3,
+    event: { type: 'text_delta', text: 'editing shots', block_id: 'att:1' },
+  })
+  assert.equal(client.activeHostTurns.has(`wr_other:${tidDropped}`), false, 'unconfirmed mid-turn buffer must be purged')
+
+  // Subsequent terminal frame streams live and clears activeHostTurns.
+  sinkEmit(sid, tidConfirmed, 4, { type: 'done', message: 'editing shots' })
+  const liveDone = await conn2.nextMessage()
+  assert.deepEqual(liveDone, {
+    type: 'host_turn',
+    session_id: sid,
+    turn_id: tidConfirmed,
+    seq: 4,
+    event: { type: 'done', message: 'editing shots' },
+  })
+  assert.equal(client.activeHostTurns.size, 0)
+})
+
+test('host_turn started while WS is disconnected retains started (seq 0) & terminal done across overflow and replays full turn on hello_ack', { timeout: 6000 }, async (t) => {
+  const srv = startWsServer()
+  const url = await srv.listen()
+  t.after(() => srv.close())
+
+  const client = new ColabReelBridgeClient(
+    { buildStatus: async () => ({ ready: true, host_profile: 'desktop' }) },
+    {
+      pluginConfig: { backendUrl: url, bridgeToken: 'tok-offline-start' },
+      reconnectGraceMs: 2000,
+      backoffMs: [70],
+      maxBufferedTurnEvents: 16,
+    },
+  )
+  t.after(() => client.dispose())
+
+  client.start()
+  const { conn: conn1 } = await srv.nextHello()
+  conn1.send({ type: 'hello_ack', ok: true })
+  conn1.send({ type: 'ping', ts: 1 })
+  await conn1.nextMessage()
+
+  // Disconnect conn1 BEFORE the host turn starts.
+  conn1.destroy()
+  await delay(15)
+
+  const sid = 'wr_offline_goal'
+  const tid = 'c'.repeat(32)
+  assert.equal(
+    client.sendHostTurnEvent(sid, tid, 0, {
+      type: 'started',
+      user: '继续执行目标',
+      origin: 'goal',
+      model: 'deepseek-reasoner',
+    }),
+    true,
+  )
+  // Push a non-delta tool_call + 20 text_deltas (> maxBufferedTurnEvents=16) + terminal done while offline.
+  client.sendHostTurnEvent(sid, tid, 1, { type: 'tool_call', name: 'studio_read_context', call_id: 'c1', args: {} })
+  for (let i = 0; i < 20; i += 1) {
+    client.sendHostTurnEvent(sid, tid, 2 + i, { type: 'text_delta', text: `chunk-${i}`, block_id: 'b:0' })
+  }
+  client.sendHostTurnEvent(sid, tid, 22, { type: 'tool_result', name: 'studio_read_context', call_id: 'c1', ok: true, summary: 'ok' })
+  client.sendHostTurnEvent(sid, tid, 23, { type: 'done', message: 'offline goal round complete' })
+
+  const { hello: hello2, conn: conn2 } = await srv.nextHello()
+  assert.deepEqual(hello2.active_host_turns, [{ session_id: sid, turn_id: tid }])
+  // Server has never seen `tid` before, so `hello_ack.active_host_turns` is empty!
+  conn2.send({ type: 'hello_ack', ok: true, active_host_turns: [] })
+
+  const received = []
+  while (true) {
+    const msg = await conn2.nextMessage()
+    received.push(msg)
+    if (msg.event?.type === 'done') break
+  }
+
+  // Index 0 MUST still be `seq: 0` `started`, non-delta tool_call/tool_result preserved, and terminal `done` delivered last.
+  assert.equal(received[0].seq, 0)
+  assert.equal(received[0].event.type, 'started')
+  assert.equal(received[0].event.origin, 'goal')
+  assert.ok(received.some((m) => m.event.type === 'tool_call' && m.event.call_id === 'c1'))
+  assert.ok(received.some((m) => m.event.type === 'tool_result' && m.event.call_id === 'c1'))
+  assert.equal(received.at(-1).seq, 23)
+  assert.deepEqual(received.at(-1).event, { type: 'done', message: 'offline goal round complete' })
+  assert.equal(client.activeHostTurns.size, 0)
+})
+
