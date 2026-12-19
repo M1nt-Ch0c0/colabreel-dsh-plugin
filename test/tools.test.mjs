@@ -88,23 +88,34 @@ test('synced remote tools from bridgeBus take precedence and watch timeout_ms ex
       name: 'studio_jobs',
       description: 'synced watch tool',
       parameters: { type: 'object', properties: { op: { type: 'string' }, timeout_ms: { type: 'integer' } }, required: ['op'] },
+      bridge: { watch_timeout_arg: 'timeout_ms' },
+    },
+    {
+      name: 'studio_plain',
+      description: 'plain tool without watch_timeout_arg opt-in',
+      parameters: { type: 'object', properties: { timeout_ms: { type: 'integer' } } },
     },
   ]
   assert.equal(bus.setRemoteTools(customTools), true)
+  assert.equal(bus.setRemoteTools(structuredClone(customTools)), false, 'unchanged tool schemas must return false')
 
-  const timeouts = []
-  t.mock.method(bus, 'callStudio', async (path, _body, _signal, timeoutMs) => {
-    timeouts.push([path, timeoutMs])
+  const calls = []
+  t.mock.method(bus, 'callStudio', async (path, body, _signal, timeoutMs) => {
+    calls.push([path, body, timeoutMs])
     return { matched: true }
   })
 
   const registered = new Map()
   apply({ tools: { register: tool => registered.set(tool.name, tool) } })
-  assert.deepEqual([...registered.keys()], ['studio_jobs'])
+  assert.deepEqual([...registered.keys()], ['studio_jobs', 'studio_plain'])
   assert.equal(registered.get('studio_jobs').description, 'synced watch tool')
 
-  await registered.get('studio_jobs').execute({ op: 'watch', timeout_ms: 45_000 }, { agent: { id: 's1' } })
-  assert.deepEqual(timeouts[0], ['/tool', 55_000])
+  await registered.get('studio_jobs').execute({ op: 'watch', timeout_ms: 45_000 }, { agent: { id: 's1' }, callId: 'call-watch-1' })
+  await registered.get('studio_plain').execute({ timeout_ms: 45_000 }, { agent: { id: 's1' }, callId: 'call-plain-1' })
+  assert.deepEqual(calls, [
+    ['/tool', { name: 'studio_jobs', args: { op: 'watch', timeout_ms: 45_000 }, session_id: 's1', turn_epoch: 0, call_id: 'call-watch-1' }, 55_000],
+    ['/tool', { name: 'studio_plain', args: { timeout_ms: 45_000 }, session_id: 's1', turn_epoch: 0, call_id: 'call-plain-1' }, undefined],
+  ])
 })
 
 test('getBridgeBus upgrades a pre-existing legacy global singleton without losing activeClient', () => {
@@ -203,8 +214,8 @@ test('tool.bridge metadata drives timeout/image_blocks/watch_timeout_arg, is str
   ])
 })
 
-test('bundled STUDIO_TOOLS aligns with all 26 ColabReel tools and H3 skill removes duplicate references & stale metadata', async () => {
-  const { existsSync, readFileSync } = await import('node:fs')
+test('bundled STUDIO_TOOLS aligns with all 26 ColabReel tools and bridge metadata from SSOT', async () => {
+  const { existsSync } = await import('node:fs')
   assert.equal(STUDIO_TOOLS.length, 26)
   const byName = new Map(STUDIO_TOOLS.map((item) => [item.name, item]))
 
@@ -217,11 +228,9 @@ test('bundled STUDIO_TOOLS aligns with all 26 ColabReel tools and H3 skill remov
   assert.ok('detail' in byName.get('studio_list_nodes').parameters.properties)
   assert.ok('description' in byName.get('studio_manage_template').parameters.properties)
   assert.equal(byName.get('studio_edit_media').parameters.properties.end_s.exclusiveMinimum, 0)
-
-  assert.equal(existsSync(new URL('../skills/h3-prompt-writing/references', import.meta.url)), false)
-  const h3Skill = readFileSync(new URL('../skills/h3-prompt-writing/SKILL.md', import.meta.url), 'utf8')
-  assert.doesNotMatch(h3Skill, /openai\.yaml/)
-  assert.doesNotMatch(h3Skill, /4–15 seconds/)
-  assert.match(h3Skill, /124–345/)
+  assert.deepEqual(byName.get('studio_rewrite_prompt').bridge, { timeout_ms: 180_000, image_blocks: true })
+  assert.deepEqual(byName.get('studio_run_status').bridge, { watch_timeout_arg: 'timeout_ms' })
+  assert.deepEqual(byName.get('studio_jobs').bridge, { watch_timeout_arg: 'timeout_ms' })
+  assert.equal(existsSync(new URL('../skills', import.meta.url)), false)
 })
 

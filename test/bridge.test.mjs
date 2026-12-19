@@ -153,19 +153,23 @@ function makeFakeCtx(home, webServer) {
   let selected = { provider: 'openai', model: 'gpt-4o' }
   function newAgent(id, preset, createdAt = Date.now()) {
     const tools = new Map()
+    const sections = new Map()
     const contexts = new Map()
     const skills = new Map()
     const scope = {
       tools: { register(tool) { assert.ok(!tools.has(tool.name)); tools.set(tool.name, tool) } },
-      systemPrompt: { context(entry) { contexts.set(entry.name, entry) } },
+      systemPrompt: {
+        section(entry) { sections.set(entry.name, entry) },
+        context(entry) { contexts.set(entry.name, entry) },
+      },
       skills: { register(skill) { skills.set(skill.name, skill) } },
     }
     const agent = {
-      id, preset, tools, contexts, skills, status: 'idle',
+      id, preset, tools, sections, contexts, skills, status: 'idle',
       session: { header: { id, createdAt, agentPreset: preset } },
       ctx: { plugin(plugin, config) {
         plugin.apply(scope, config)
-        return { dispose() { tools.clear(); contexts.clear(); skills.clear() } }
+        return { dispose() { tools.clear(); sections.clear(); contexts.clear(); skills.clear() } }
       } },
       model: { current: () => selected, select: next => { selected = { ...next } } },
       whenIdle: () => Promise.resolve(), cancel() {},
@@ -267,13 +271,16 @@ test('writing prompts and labelled reference images are submitted to the selecte
   t.after(() => handlers.dispose())
   const input = { session_id: sessionId, turn_id: 'first', message: '只输出含 scenes 的分镜 JSON。', context_note: 'workflow instructions' }
   await handlers.runTurn(input, () => {})
+  const agent = ctx.root.get('agents').get(sessionId)
+  assert.equal(agent.contexts.get('colabreel:stage').text({ session: agent.session }), 'workflow instructions')
   await handlers.runTurn({ ...input, turn_id: 'second', message: '按首帧改写', context_note: 'image instructions', images: [
     { label: 'First Frame', data_b64: 'iVBORw0KGgo=' },
   ] }, () => {})
   assert.deepEqual(seen.map(r => r.sessionId), [sessionId, sessionId])
-  assert.match(seen[0].content[0].text, /workflow instructions[\s\S]*只输出含 scenes 的分镜 JSON。/)
-  assert.deepEqual(seen[1].content, [{ type: 'text', text: '[当前界面上下文] image instructions\n\n按首帧改写' }, { type: 'text', text: 'First Frame' },
+  assert.equal(seen[0].content[0].text, '只输出含 scenes 的分镜 JSON。')
+  assert.deepEqual(seen[1].content, [{ type: 'text', text: '按首帧改写' }, { type: 'text', text: 'First Frame' },
     { type: 'image', attachment }])
+  assert.equal(agent.contexts.get('colabreel:stage').text({ session: agent.session }), 'image instructions')
 })
 
 test('only the active workbench turn redirects ask_user_question to a chat reply', async t => {
@@ -562,12 +569,15 @@ test('bridge origin follows one session across modes, reload and resume', async 
   assert.equal(explicit.agent.preset, 'standard')
   for (const { agent } of [bridge, explicit]) {
     assert.ok(agent.tools.has('studio_read_context'))
-    assert.equal(agent.contexts.get('colabreel:studio').required, true)
-    assert.deepEqual([...agent.skills.keys()].sort(), ['h3-prompt-writing', 'image-prompt-writing'])
+    assert.equal(agent.sections.get('colabreel:studio').order, 100)
+    assert.equal(agent.sections.get('colabreel:studio').interpolate, false)
+    assert.equal(agent.contexts.get('colabreel:stage').required, true)
+    assert.equal(agent.contexts.get('colabreel:stage').order, 110)
+    assert.equal(agent.skills.size, 0)
   }
   assert.equal((await first.sessions.resolve(controller, 'studio-a')).state, 'reused')
   assert.equal((await first.sessions.resolve(controller, 'native')).error.code, 'invalid_argument')
-  assert.equal(native.tools.size + native.contexts.size + native.skills.size, 0)
+  assert.equal(native.tools.size + native.sections.size + native.contexts.size + native.skills.size, 0)
 
   const header = bridge.agent.session.header
   await first.dispose()
@@ -699,7 +709,7 @@ test('callStudio honors custom timeoutMs, sends rpc_cancel on timeout/abort, and
   }
 })
 
-test('a workbench question pauses the deadline and resumes or stops its original turn', { timeout: 6000 }, async t => {
+test('a workbench question answers or stops its original turn cleanly', { timeout: 6000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'cr-question-turn-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const ctx = makeFakeCtx(home)
@@ -726,14 +736,13 @@ test('a workbench question pauses the deadline and resumes or stops its original
     const events = []
     const opened = Promise.withResolvers()
     const turn = handlers.runTurn({ session_id: session, turn_id: outcome, message: 'help me choose',
-      interactive_questions: true, timeout_seconds: 0.1 }, event => {
+      interactive_questions: true, timeout_seconds: 5 }, event => {
       events.push(event)
       if (event.type === 'question') opened.resolve(event.request_id)
     })
     const request_id = await opened.promise
     const answer = { session_id: session, turn_id: outcome, request_id, answers: [{ id: 'style', selected: ['写实'] }] }
     if (outcome === 'answer') {
-      await new Promise(resolve => setTimeout(resolve, 160))
       assert.equal(handlers.answerQuestion(answer).ok, true)
       await turn
       assert.equal(events.find(event => event.type === 'question_resolved').outcome, 'answered')
@@ -779,21 +788,25 @@ test('DSH 0.3.0 / Cordis 4.2 contract: strict proxy without .root, modelControll
 
   function newAgent(id, preset = 'standard', createdAt = Date.now()) {
     const tools = new Map()
+    const sections = new Map()
     const contexts = new Map()
     const skills = new Map()
     const scope = {
       tools: { register(tool) { tools.set(tool.name, tool) } },
-      systemPrompt: { context(entry) { contexts.set(entry.name, entry) } },
+      systemPrompt: {
+        section(entry) { sections.set(entry.name, entry) },
+        context(entry) { contexts.set(entry.name, entry) },
+      },
       skills: { register(skill) { skills.set(skill.name, skill) } },
     }
     const agent = {
-      id, preset, tools, contexts, skills, status: 'idle',
+      id, preset, tools, sections, contexts, skills, status: 'idle',
       session: { header: { id, createdAt, agentPreset: preset } },
       ctx: {
         get: () => undefined,
         plugin(plugin, config) {
           plugin.apply(scope, config)
-          return { dispose() { tools.clear(); contexts.clear(); skills.clear() } }
+          return { dispose() { tools.clear(); sections.clear(); contexts.clear(); skills.clear() } }
         },
       },
       model: { current: () => selected, select: next => { selected = { ...next } } },
@@ -1324,7 +1337,8 @@ test('forkSession forks a bridge-owned DSH session, claims ownership, mounts too
   assert.equal(forked.data.source_session_id, sourceId)
   const childAgent = ctx.root.get('agents').get('session-fork-1')
   assert.ok(childAgent.tools.size > 0, 'forked session must mount studio tools')
-  assert.ok(childAgent.contexts.has('colabreel:studio'), 'forked session must mount studio context')
+  assert.ok(childAgent.sections.has('colabreel:studio'), 'forked session must mount studio section')
+  assert.ok(childAgent.contexts.has('colabreel:stage'), 'forked session must mount dynamic stage context')
   assert.equal(await handlers.sessions.canForget('session-fork-1'), true)
 
   // Subsequent turn on the forked session reuses it cleanly without creating a new session.

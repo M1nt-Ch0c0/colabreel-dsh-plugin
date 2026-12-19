@@ -20,18 +20,23 @@ function makeRichCtx(home) {
 
   function newAgent(id, preset = 'standard', createdAt = Date.now()) {
     const tools = new Map()
+    const sections = new Map()
     const contexts = new Map()
     const skills = new Map()
     let scopeDisposed = 0
     const scopeApi = {
       tools: { register(tool) { tools.set(tool.name, tool) } },
-      systemPrompt: { context(entry) { contexts.set(entry.name, entry) } },
+      systemPrompt: {
+        section(entry) { sections.set(entry.name, entry) },
+        context(entry) { contexts.set(entry.name, entry) },
+      },
       skills: { register(skill) { skills.set(skill.name, skill) } },
     }
     const agent = {
       id,
       preset,
       tools,
+      sections,
       contexts,
       skills,
       status: 'idle',
@@ -47,6 +52,7 @@ function makeRichCtx(home) {
           return {
             async dispose() {
               tools.clear()
+              sections.clear()
               contexts.clear()
               skills.clear()
             },
@@ -310,7 +316,7 @@ test('rich DSH 0.3.0-rc.3 events: text_delta, thinking_delta/thinking, assistant
   assert.deepEqual(multiEvents.at(-1), { type: 'done', message: '', dsh_created_at: createdAt })
 })
 
-test('idle_timeout_seconds resets on DSH activity, pauses during host approval, expires on silence, and emits periodic heartbeats', { timeout: 6000 }, async (t) => {
+test('hard timeout_seconds backstop cancels hung turns with TURN_TIMEOUT_CANCEL while active turns emit periodic heartbeats', { timeout: 6000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'cr-idle-hb-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const ctx = makeRichCtx(home)
@@ -323,7 +329,7 @@ test('idle_timeout_seconds resets on DSH activity, pauses during host approval, 
   const sid = 'cr_' + 'b'.repeat(32)
   const sc = ctx.services.get('sessionController')
 
-  // 1. Active streaming turn exceeds idle_timeout_seconds (0.09s) because activity resets idle timer, and emits heartbeats.
+  // 1. Active streaming turn emits periodic heartbeats and finishes cleanly within timeout_seconds.
   sc.prompt = async ({ sessionId }) => {
     const agent = ctx.agents.get(sessionId)
     agent.status = 'running'
@@ -345,7 +351,7 @@ test('idle_timeout_seconds resets on DSH activity, pauses during host approval, 
   }
   const activeEvents = []
   await handlers.runTurn(
-    { session_id: sid, turn_id: 'idle-ok', message: 'stream slowly', idle_timeout_seconds: 0.09, timeout_seconds: 5 },
+    { session_id: sid, turn_id: 'hb-ok', message: 'stream slowly', timeout_seconds: 5 },
     (ev) => activeEvents.push(ev),
   )
   assert.ok(activeEvents.filter((e) => e.type === 'heartbeat').length >= 2, 'must emit periodic heartbeats while turn runs')
@@ -355,31 +361,7 @@ test('idle_timeout_seconds resets on DSH activity, pauses during host approval, 
     dsh_created_at: ctx.agents.get(sid).session.header.createdAt,
   })
 
-  // 2. Host approval pauses idle timer beyond idle_timeout_seconds.
-  sc.prompt = async ({ sessionId }) => {
-    const agent = ctx.agents.get(sessionId)
-    agent.status = 'running'
-    agent.whenIdle = async () => {
-      await ctx.emit('session/event', { id: sessionId }, { type: 'approval/asked', data: { id: 'a-pause', toolName: 'bash' } })
-      await delay(140)
-      await ctx.emit('session/event', { id: sessionId }, { type: 'approval/decided', data: { id: 'a-pause', outcome: 'allowed-once' } })
-      await ctx.emit('session/event', { id: sessionId }, { type: 'assistant/message', data: { message: { content: 'approved!' } } })
-      agent.status = 'idle'
-    }
-    return { accepted: true }
-  }
-  const approvalEvents = []
-  await handlers.runTurn(
-    { session_id: sid, turn_id: 'idle-appr', message: 'approve me', idle_timeout_seconds: 0.07, timeout_seconds: 5 },
-    (ev) => approvalEvents.push(ev),
-  )
-  assert.deepEqual(approvalEvents.at(-1), {
-    type: 'done',
-    message: 'approved!',
-    dsh_created_at: ctx.agents.get(sid).session.header.createdAt,
-  })
-
-  // 3. Pure silence exceeds idle_timeout_seconds -> cancels with TURN_TIMEOUT_CANCEL and emits turn_timeout.
+  // 2. Exceeding hard timeout_seconds cancels with TURN_TIMEOUT_CANCEL and emits turn_timeout.
   const causes = []
   sc.prompt = async ({ sessionId }) => {
     const agent = ctx.agents.get(sessionId)
@@ -391,7 +373,7 @@ test('idle_timeout_seconds resets on DSH activity, pauses during host approval, 
   }
   const timeoutEvents = []
   await handlers.runTurn(
-    { session_id: sid, turn_id: 'idle-expire', message: 'silent', idle_timeout_seconds: 0.06, timeout_seconds: 5 },
+    { session_id: sid, turn_id: 'hard-expire', message: 'silent', timeout_seconds: 0.1 },
     (ev) => timeoutEvents.push(ev),
   )
   assert.deepEqual(causes, [TURN_TIMEOUT_CANCEL])
@@ -512,7 +494,7 @@ test('forgetSession survives .DS_Store without ENOTDIR, preserves .segments, use
   assert.equal(epochs.has(sid2), false, 'agent/disposed must clean globalThis sessionTurnEpochs')
 })
 
-test('BridgeSessions dynamically injects hello_ack system_prompt and skills with interpolate:false and clean offline fallback', async (t) => {
+test('BridgeSessions injects static colabreel:studio via systemPrompt.section, dynamic colabreel:stage via systemPrompt.context, and remote hello_ack skills only', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'cr-dyn-prompt-'))
   const bus = getBridgeBus()
   const prevTools = bus.remoteTools
@@ -527,43 +509,48 @@ test('BridgeSessions dynamically injects hello_ack system_prompt and skills with
 
   bus.setRemoteBundle({ tools: null, systemPrompt: null, skills: null })
   const ctx = makeRichCtx(home)
-  const skillsDir = join(new URL('../skills', import.meta.url).pathname)
-  const sessions = new BridgeSessions(ctx, skillsDir)
+  const sessions = new BridgeSessions(ctx)
   t.after(() => sessions.dispose())
 
   const agent = ctx.newAgent('cr_' + '9'.repeat(32))
   sessions.remember(agent)
   await sessions.restore(agent)
 
-  // Offline fallback: non-conflicting minimal context (does NOT forbid ask_user_question) + bundled skills.
-  const fallbackEntry = agent.contexts.get('colabreel:studio')
-  assert.equal(fallbackEntry.text, FALLBACK_STUDIO_CONTEXT)
-  assert.equal(fallbackEntry.interpolate, false)
-  assert.doesNotMatch(fallbackEntry.text, /在聊天回复中直接提问/)
-  assert.deepEqual([...agent.skills.keys()].sort(), ['h3-prompt-writing', 'image-prompt-writing'])
+  // Offline fallback: static systemPrompt.section + dynamic empty colabreel:stage context + zero bundled skills.
+  const fallbackSection = agent.sections.get('colabreel:studio')
+  assert.equal(fallbackSection.text, FALLBACK_STUDIO_CONTEXT)
+  assert.equal(fallbackSection.order, 100)
+  assert.equal(fallbackSection.interpolate, false)
+  assert.doesNotMatch(fallbackSection.text, /在聊天回复中直接提问/)
+  assert.equal(agent.contexts.has('colabreel:studio'), false)
+  const stageCtx = agent.contexts.get('colabreel:stage')
+  assert.equal(stageCtx.order, 110)
+  assert.equal(stageCtx.required, true)
+  assert.equal(stageCtx.interpolate, false)
+  assert.equal(stageCtx.text({ session: agent.session }), '')
+  assert.deepEqual([...agent.skills.keys()], [])
 
   // Server pushes authoritative system_prompt (containing {{vars.x}}) + skills via hello_ack.
   const remotePrompt = '权威静态系统提示词，支持 {{vars.style}} 占位符与 ask_user_question。'
   const remoteSkills = [
-    { name: 'colabreel-workbench', description: 'Workbench guide', content: 'Use studio_read_context first.' },
     { name: 'h3-prompt-writing', description: 'Authoritative H3', content: 'Remote H3 rules.' },
+    { name: 'image-prompt-writing', description: 'Authoritative Image', content: 'Remote Image rules.' },
     { name: 'Invalid_Skill_Name', description: 'bad', content: 'must be filtered out' },
   ]
   assert.equal(bus.setRemoteBundle({ tools: null, systemPrompt: remotePrompt, skills: remoteSkills }), true)
   await sessions.refreshTools()
 
-  const updatedEntry = agent.contexts.get('colabreel:studio')
-  assert.equal(updatedEntry.text, remotePrompt)
-  assert.equal(updatedEntry.interpolate, false)
-  assert.equal(agent.skills.has('colabreel-workbench'), true)
-  assert.equal(agent.skills.get('colabreel-workbench').source, 'colabreel')
+  const updatedSection = agent.sections.get('colabreel:studio')
+  assert.equal(updatedSection.text, remotePrompt)
+  assert.equal(updatedSection.interpolate, false)
+  assert.deepEqual([...agent.skills.keys()].sort(), ['h3-prompt-writing', 'image-prompt-writing'])
+  assert.equal(agent.skills.get('h3-prompt-writing').source, 'colabreel')
   assert.equal(agent.skills.get('h3-prompt-writing').content, 'Remote H3 rules.')
-  assert.equal(agent.skills.has('image-prompt-writing'), true, 'unoverridden bundled skills remain available')
   assert.equal(agent.skills.has('Invalid_Skill_Name'), false, 'non-kebab-case skill names must be rejected per DSH contract')
 
-  // Reconnecting to an older server without system_prompt/skills cleanly restores fallback.
+  // Reconnecting to an older server without system_prompt/skills cleanly restores fallback and empty remote skills.
   assert.equal(bus.setRemoteBundle({ tools: null, systemPrompt: null, skills: null }), true)
   await sessions.refreshTools()
-  assert.equal(agent.contexts.get('colabreel:studio').text, FALLBACK_STUDIO_CONTEXT)
-  assert.deepEqual([...agent.skills.keys()].sort(), ['h3-prompt-writing', 'image-prompt-writing'])
+  assert.equal(agent.sections.get('colabreel:studio').text, FALLBACK_STUDIO_CONTEXT)
+  assert.deepEqual([...agent.skills.keys()], [])
 })
