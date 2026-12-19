@@ -652,3 +652,157 @@ test('5. apply(ctx) calls syncRemoteBundle once per hello_ack and deduplicates i
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(mountCount, 2, 'identical reconnect hello_ack must not trigger redundant scope remount')
 })
+
+test('6. Multi-message agent/inbox/claimed batch (next-step + synthetic preceding Studio next-turn rpcId) promotes cleanly to bridge without hijacking or leaking host bindings', { timeout: 5000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-inbox-batch-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeNativeChannelCtx(home)
+  const hostFrames = []
+  const handlers = createHandlers(ctx, {
+    heartbeatIntervalMs: 25,
+    onHostTurn: (sessionId, turnId, seq, event) => hostFrames.push({ sessionId, turnId, seq, event }),
+  })
+  t.after(() => handlers.dispose())
+
+  const sid = 'wr_inbox_batch_1'
+  const studioTurnId = 'f'.repeat(32)
+  const seedAgent = ctx.newAgent(sid, 'standard', 1700333000)
+  handlers.sessions.remember(seedAgent)
+  await handlers.sessions.restore(seedAgent)
+
+  ctx.services.get('sessionController').prompt = async ({ sessionId, requestId }) => {
+    const a = ctx.agents.get(sessionId)
+    a.setRunning()
+    queueMicrotask(async () => {
+      await ctx.emit('session/event', a.session, { type: 'turn/start', seq: 10, data: { turn: 5 } })
+      // Mismatched turn number must be ignored.
+      await ctx.emit('agent/inbox/claimed', {
+        agent: a,
+        turn: 4,
+        message: { role: 'user', source: { kind: 'user', rpcId: 'stale-turn' } },
+      })
+      // Synthetic next-step message must be skipped (keeps mode === 'pending').
+      await ctx.emit('agent/inbox/claimed', {
+        agent: a,
+        turn: 5,
+        message: { role: 'user', source: { kind: 'todo-reminder', form: 'notice' } },
+      })
+      assert.equal(handlers.observer.openTurns.get(sessionId)?.mode, 'pending')
+      // Retained non-synthetic next-step message precedes Studio's next-turn message in the same claim batch!
+      await ctx.emit('agent/inbox/claimed', {
+        agent: a,
+        turn: 5,
+        message: { role: 'user', content: [{ type: 'text', text: 'retained next-step steer' }], source: { kind: 'user', rpcId: 'steer-1' } },
+      })
+      // Now Studio's own next-turn message is emitted in the same synchronous claim batch -> must promote to 'bridge'!
+      await ctx.emit('agent/inbox/claimed', {
+        agent: a,
+        turn: 5,
+        message: { role: 'user', content: [{ type: 'text', text: '工作台实际请求' }], source: { kind: 'user', rpcId: requestId } },
+      })
+      assert.equal(handlers.observer.openTurns.get(sessionId)?.mode, 'bridge')
+      // Ask an interactive question to prove tentative host question binding was torn down and Studio receives it!
+      const askP = ctx.ask({
+        agent: a,
+        questions: [{ id: 'q-batch', question: 'Confirm batch?', options: [{ label: 'Yes' }] }],
+      })
+      await askP
+      await ctx.emit('session/event', a.session, {
+        type: 'assistant/message',
+        seq: 11,
+        surfaceOp: 'append',
+        data: { turn: 5, step: 1, message: { content: '批次路由正常。' } },
+      })
+      await ctx.emit('session/event', a.session, {
+        type: 'turn/end',
+        seq: 12,
+        data: { turn: 5, reason: { kind: 'completed' } },
+      })
+      a.setIdle()
+    })
+    return { accepted: true }
+  }
+
+  const studioEvents = []
+  const res = await handlers.runTurn(
+    { session_id: sid, turn_id: studioTurnId, message: '工作台实际请求', interactive_questions: true },
+    (ev) => {
+      studioEvents.push(ev)
+      if (ev.type === 'question') {
+        assert.equal(handlers.answerQuestion({
+          session_id: sid,
+          turn_id: studioTurnId,
+          request_id: ev.request_id,
+          answers: [{ id: 'q-batch', selected: ['Yes'] }],
+        }).ok, true)
+      }
+    },
+  )
+
+  assert.equal(res.ok, true)
+  assert.equal(hostFrames.length, 0, 'promoted Studio turn must emit ZERO duplicate host_turn frames')
+  assert.ok(studioEvents.some((e) => e.type === 'question' && e.questions[0]?.id === 'q-batch'))
+  assert.ok(studioEvents.some((e) => e.type === 'question_resolved' && e.outcome === 'answered'))
+  assert.deepEqual(studioEvents.at(-1), {
+    type: 'done',
+    message: '批次路由正常。',
+    dsh_created_at: seedAgent.session.header.createdAt,
+    dsh_start_seq: 10,
+    dsh_end_seq: 12,
+    dsh_turn: 5,
+  })
+})
+
+test('7. finalizeBridgeTurn flushes pending host_approval as resolved before emitting terminal event on turn/end', { timeout: 5000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-bridge-appr-flush-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeNativeChannelCtx(home)
+  const handlers = createHandlers(ctx, { heartbeatIntervalMs: 0 })
+  t.after(() => handlers.dispose())
+
+  const sid = 'wr_bridge_appr_flush'
+  const seedAgent = ctx.newAgent(sid, 'standard', 1700444000)
+  handlers.sessions.remember(seedAgent)
+  await handlers.sessions.restore(seedAgent)
+
+  ctx.services.get('sessionController').prompt = async ({ sessionId, requestId }) => {
+    const a = ctx.agents.get(sessionId)
+    await ctx.emit('session/event', a.session, { type: 'turn/start', seq: 0, data: { turn: 1 } })
+    await ctx.emit('session/event', a.session, {
+      type: 'user/message',
+      seq: 1,
+      surfaceOp: 'append',
+      data: { role: 'user', content: [{ type: 'text', text: 'probe' }], source: { kind: 'user', rpcId: requestId } },
+    })
+    await ctx.emit('session/event', a.session, {
+      type: 'approval/asked',
+      seq: 2,
+      data: { id: 'appr-unclosed', toolName: 'bash', reason: 'Run probe' },
+    })
+    // Turn ends without an explicit approval/decided -> finalizeBridgeTurn MUST flush resolved before terminal error!
+    await ctx.emit('session/event', a.session, {
+      type: 'turn/end',
+      seq: 3,
+      data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+    })
+    return { accepted: true }
+  }
+
+  const events = []
+  await handlers.runTurn({ session_id: sid, turn_id: 'a'.repeat(32), message: 'probe' }, (ev) => events.push(ev))
+
+  const waitingIdx = events.findIndex((e) => e.type === 'host_approval' && e.state === 'waiting')
+  const resolvedIdx = events.findIndex((e) => e.type === 'host_approval' && e.state === 'resolved')
+  const errorIdx = events.findIndex((e) => e.type === 'error')
+  assert.ok(waitingIdx >= 0, 'waiting host_approval must be emitted')
+  assert.ok(resolvedIdx > waitingIdx, 'resolved host_approval must be flushed on turn/end')
+  assert.ok(errorIdx > resolvedIdx, 'resolved host_approval must precede terminal error')
+  assert.deepEqual(events[resolvedIdx], {
+    type: 'host_approval',
+    state: 'resolved',
+    kind: 'tool_approval',
+    summary: 'Run probe',
+  })
+  assert.equal(events[errorIdx].code, 'turn_stopped')
+})
+
