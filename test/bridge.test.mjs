@@ -334,7 +334,11 @@ test('a Studio prompt restores its archived host session and reports a rejected 
   const original = await controller.resolveAgent(id)
   archived.add(id)
   await send(id)
-  assert.deepEqual(events.at(-1), { type: 'done', message: '已完成分镜调整。' })
+  assert.deepEqual(events.at(-1), {
+    type: 'done',
+    message: '已完成分镜调整。',
+    dsh_created_at: original.agent.session.header.createdAt,
+  })
   assert.equal((await controller.resolveAgent(id)).agent, original.agent)
   assert.equal((await send(native.id)).code, 'invalid_argument')
   assert.deepEqual([...archived], [native.id])
@@ -733,7 +737,9 @@ test('a workbench question pauses the deadline and resumes or stops its original
       assert.equal(handlers.answerQuestion(answer).ok, true)
       await turn
       assert.equal(events.find(event => event.type === 'question_resolved').outcome, 'answered')
-      assert.deepEqual(events.at(-1), { type: 'done', message: '写实' })
+      assert.equal(events.at(-1).type, 'done')
+      assert.equal(events.at(-1).message, '写实')
+      assert.equal(typeof events.at(-1).dsh_created_at, 'number')
     } else {
       await handlers.stopTurn({ session_id: session })
       await turn
@@ -926,12 +932,13 @@ test('DSH 0.3.0 / Cordis 4.2 contract: strict proxy without .root, modelControll
   // 2. commands.execute() unwraps { commandId, result } for both success and error
   const cmdEvents = []
   await handlers.runTurn({ session_id: 'cr_' + '1'.repeat(32), message: '/compact', command: { name: 'compact', args: '', source: 'host' } }, e => cmdEvents.push(e))
-  assert.deepEqual(cmdEvents.at(-1), { type: 'done', message: 'No compactable history yet.' })
+  const cmdCreatedAt = agents.get('cr_' + '1'.repeat(32)).session.header.createdAt
+  assert.deepEqual(cmdEvents.at(-1), { type: 'done', message: 'No compactable history yet.', dsh_created_at: cmdCreatedAt })
 
   commandResult = { commandId: 'cmd-2', result: { kind: 'error', text: 'Compact failed' } }
   const cmdErrEvents = []
   await handlers.runTurn({ session_id: 'cr_' + '1'.repeat(32), message: '/compact', command: { name: 'compact', args: '', source: 'host' } }, e => cmdErrEvents.push(e))
-  assert.deepEqual(cmdErrEvents.at(-1), { type: 'error', code: 'model_error', message: 'Compact failed' })
+  assert.deepEqual(cmdErrEvents.at(-1), { type: 'error', code: 'model_error', message: 'Compact failed', dsh_created_at: cmdCreatedAt })
 
   // 3. Encoded image admission passes canonical base64 { type: 'image', mediaType, data }
   const png1x1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
@@ -952,7 +959,7 @@ test('DSH 0.3.0 / Cordis 4.2 contract: strict proxy without .root, modelControll
   promptBehavior = async () => { throw Object.assign(new Error('Model does not support images'), { code: 'session/attachment-invalid' }) }
   const rejectEvents = []
   await handlers.runTurn({ session_id: 'cr_' + '1'.repeat(32), message: 'hi' }, e => rejectEvents.push(e))
-  assert.deepEqual(rejectEvents.at(-1), { type: 'error', code: 'model_error', message: 'Model does not support images' })
+  assert.deepEqual(rejectEvents.at(-1), { type: 'error', code: 'model_error', message: 'Model does not support images', dsh_created_at: cmdCreatedAt })
 
   promptBehavior = async ({ sessionId }) => {
     emit('agent/error', { agent: agents.get(sessionId), error: new Error('upstream 401') })
@@ -960,7 +967,7 @@ test('DSH 0.3.0 / Cordis 4.2 contract: strict proxy without .root, modelControll
   }
   const agentErrEvents = []
   await handlers.runTurn({ session_id: 'cr_' + '1'.repeat(32), message: 'hi' }, e => agentErrEvents.push(e))
-  assert.deepEqual(agentErrEvents.at(-1), { type: 'error', code: 'model_error', message: 'upstream 401' })
+  assert.deepEqual(agentErrEvents.at(-1), { type: 'error', code: 'model_error', message: 'upstream 401', dsh_created_at: cmdCreatedAt })
 
   // 5. Thrown RemoteError from sc.create returns a structured error
   createThrows = Object.assign(new Error('preset unavailable'), { code: 'agent-preset/not-found' })

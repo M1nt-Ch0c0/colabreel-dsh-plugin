@@ -242,7 +242,8 @@ test('rich DSH 0.3.0-rc.3 events: text_delta, thinking_delta/thinking, assistant
   assert.equal(results[0].summary, 'Loaded 3 steps')
   assert.equal(results[1].ok, false)
   assert.equal(results[1].error, 'Sandbox blocked')
-  assert.deepEqual(events.at(-1), { type: 'done', message: 'All edits finished.' })
+  const createdAt = ctx.agents.get(sid).session.header.createdAt
+  assert.deepEqual(events.at(-1), { type: 'done', message: 'All edits finished.', dsh_created_at: createdAt })
 
   // Verify DSH 0.3.0 TurnEndReason { kind: 'error', error: { message } } surfaces exact message.
   sc.prompt = async ({ sessionId }) => {
@@ -254,7 +255,7 @@ test('rich DSH 0.3.0-rc.3 events: text_delta, thinking_delta/thinking, assistant
   }
   const errEvents = []
   await handlers.runTurn({ session_id: sid, turn_id: 'rich-err', message: 'retry' }, (ev) => errEvents.push(ev))
-  assert.deepEqual(errEvents.at(-1), { type: 'error', code: 'model_error', message: 'Upstream 429 quota exceeded' })
+  assert.deepEqual(errEvents.at(-1), { type: 'error', code: 'model_error', message: 'Upstream 429 quota exceeded', dsh_created_at: createdAt })
 
   // Verify multiple reasoning blocks in one attempt deduplicate by block index, AND flushing pendingAnswer on hasToolCalls clears answer.
   sc.prompt = async ({ sessionId }) => {
@@ -306,7 +307,7 @@ test('rich DSH 0.3.0-rc.3 events: text_delta, thinking_delta/thinking, assistant
     'First non-tool message',
     'Running concluding tool',
   ])
-  assert.deepEqual(multiEvents.at(-1), { type: 'done', message: '' })
+  assert.deepEqual(multiEvents.at(-1), { type: 'done', message: '', dsh_created_at: createdAt })
 })
 
 test('idle_timeout_seconds resets on DSH activity, pauses during host approval, expires on silence, and emits periodic heartbeats', { timeout: 6000 }, async (t) => {
@@ -348,7 +349,11 @@ test('idle_timeout_seconds resets on DSH activity, pauses during host approval, 
     (ev) => activeEvents.push(ev),
   )
   assert.ok(activeEvents.filter((e) => e.type === 'heartbeat').length >= 2, 'must emit periodic heartbeats while turn runs')
-  assert.deepEqual(activeEvents.at(-1), { type: 'done', message: 'alive!' })
+  assert.deepEqual(activeEvents.at(-1), {
+    type: 'done',
+    message: 'alive!',
+    dsh_created_at: ctx.agents.get(sid).session.header.createdAt,
+  })
 
   // 2. Host approval pauses idle timer beyond idle_timeout_seconds.
   sc.prompt = async ({ sessionId }) => {
@@ -368,7 +373,11 @@ test('idle_timeout_seconds resets on DSH activity, pauses during host approval, 
     { session_id: sid, turn_id: 'idle-appr', message: 'approve me', idle_timeout_seconds: 0.07, timeout_seconds: 5 },
     (ev) => approvalEvents.push(ev),
   )
-  assert.deepEqual(approvalEvents.at(-1), { type: 'done', message: 'approved!' })
+  assert.deepEqual(approvalEvents.at(-1), {
+    type: 'done',
+    message: 'approved!',
+    dsh_created_at: ctx.agents.get(sid).session.header.createdAt,
+  })
 
   // 3. Pure silence exceeds idle_timeout_seconds -> cancels with TURN_TIMEOUT_CANCEL and emits turn_timeout.
   const causes = []
