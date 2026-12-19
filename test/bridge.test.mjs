@@ -1368,3 +1368,40 @@ test('forkSession forks a bridge-owned DSH session, claims ownership, mounts too
   assert.equal(wsResp.data.session_id, 'session-fork-2')
   assert.equal(await handlers.sessions.canForget('session-fork-2'), true)
 })
+
+test('each handshake publishes one bundle and an identical reconnect keeps existing scopes', { timeout: 8000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-reconnect-bundle-'))
+  const ctx = makeFakeCtx(home)
+  const server = startMockColabServer('bundle-token')
+  const bus = getBridgeBus()
+  const prior = { tools: bus.remoteTools, systemPrompt: bus.remoteSystemPrompt, skills: bus.remoteSkills }
+  const publish = t.mock.method(bus, 'setRemoteBundle')
+  const refresh = t.mock.method(BridgeSessions.prototype, 'refreshTools')
+  t.after(async () => {
+    await ctx.dispose()
+    await server.close()
+    publish.mock.restore()
+    refresh.mock.restore()
+    bus.setRemoteBundle(prior)
+    rmSync(home, { recursive: true, force: true })
+  })
+  const backendUrl = await server.listen()
+  writeStoredConfig({ backendUrl, bridgeToken: 'bundle-token' }, home)
+  const incoming = server.nextHello()
+  await apply(ctx)
+  const first = await incoming
+  async function hello(conn) {
+    conn.send({ type: 'hello_ack', ok: true, system_prompt: 'native reconnect test' })
+    conn.send({ type: 'ping', ts: 2 })
+    assert.deepEqual(await conn.nextMessage(), { type: 'pong', ts: 2 })
+  }
+  await hello(first.conn)
+  assert.equal(publish.mock.callCount(), 1)
+  assert.equal(refresh.mock.callCount(), 1)
+  const reconnect = server.nextHello()
+  first.conn.close(1012)
+  await hello((await reconnect).conn)
+  assert.equal(publish.mock.callCount(), 2)
+  assert.equal(refresh.mock.callCount(), 1)
+  assert.equal(bus.getSystemPrompt(), 'native reconnect test')
+})
