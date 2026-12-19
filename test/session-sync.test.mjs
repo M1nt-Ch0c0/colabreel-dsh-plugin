@@ -31,11 +31,15 @@ function makeSyncTestCtx(home) {
 
   function newAgent(id, { preset = 'standard', createdAt = 1766100000000, events = [], seq = null } = {}) {
     const tools = new Map()
+    const sections = new Map()
     const contexts = new Map()
     const skills = new Map()
     const scopeApi = {
       tools: { register(tool) { tools.set(tool.name, tool) } },
-      systemPrompt: { context(entry) { contexts.set(entry.name, entry) } },
+      systemPrompt: {
+        section(entry) { sections.set(entry.name, entry) },
+        context(entry) { contexts.set(entry.name, entry) },
+      },
       skills: { register(skill) { skills.set(skill.name, skill) } },
     }
     let idleWaiters = []
@@ -54,6 +58,7 @@ function makeSyncTestCtx(home) {
       id,
       preset,
       tools,
+      sections,
       contexts,
       skills,
       status: 'idle',
@@ -67,6 +72,7 @@ function makeSyncTestCtx(home) {
           return {
             async dispose() {
               tools.clear()
+              sections.clear()
               contexts.clear()
               skills.clear()
             },
@@ -769,7 +775,7 @@ test('3. surfaceOp: replace immunity (/compact + toolResultPruner) & expanded sy
   assert.equal(turn.origin, 'host')
   assert.equal(turn.model, 'deepseek-reasoner')
   assert.equal(turn.answer, '已完成镜头调整。')
-  assert.deepEqual(turn.tools, [{ name: 'studio_read_context', ok: true }])
+  assert.deepEqual(turn.tools, [{ name: 'studio_read_context', call_id: 'c1', ok: true }])
   const toolBlocks = turn.blocks.filter((b) => b.type === 'tool')
   assert.equal(toolBlocks.length, 1)
   assert.equal(toolBlocks[0].summary, 'Loaded 4 shots', 'pruned replacement must not overwrite or duplicate tool result')
@@ -864,7 +870,7 @@ test('4. Cold interrupted + TOOL_NOT_STARTED recovery, all 7 TurnEndReason kinds
   assert.equal(t1.turn_end_reason, 'interrupted')
   assert.equal(t1.rpc_id, 'a'.repeat(32))
   assert.equal(t1.origin, 'studio')
-  assert.deepEqual(t1.tools, [{ name: 'studio_edit_workflow', op: 'patch', ok: false }])
+  assert.deepEqual(t1.tools, [{ name: 'studio_edit_workflow', op: 'patch', call_id: 'tc-not-started', ok: false }])
   const crashedToolBlock = t1.blocks.find((b) => b.type === 'tool' && b.call_id === 'tc-not-started')
   assert.ok(crashedToolBlock, 'TOOL_NOT_STARTED result must be recovered from assistantToolCalls')
   assert.equal(crashedToolBlock.op, 'patch')
@@ -1338,10 +1344,10 @@ test('8. Studio prompt wrapper stripping (modern, legacy skill_content, prior JS
   assert.equal(turn.origin, 'studio')
   assert.equal(turn.user, '把第二个镜头改成特写')
   assert.deepEqual(turn.tools, [
-    { name: 'studio_edit_workflow', op: 'replace_steps', ok: true },
-    { name: 'studio_rewrite_prompt', ok: true },
-    { name: 'studio_read_media', ok: true },
-    { name: 'studio_edit_media', ok: false },
+    { name: 'studio_edit_workflow', op: 'replace_steps', call_id: 'st-1', ok: true },
+    { name: 'studio_rewrite_prompt', call_id: 'st-2', ok: true },
+    { name: 'studio_read_media', call_id: 'st-3', ok: true },
+    { name: 'studio_edit_media', call_id: 'st-4', ok: false },
   ])
   const serialized = JSON.stringify(turn)
   assert.equal(serialized.includes('sk-live-secret'), false)
@@ -1584,7 +1590,7 @@ test('10. Straddling /goal 0ms race (completed + live open), minEndSeq skipped_t
   assert.equal(doneSync.data.turns[0].dsh_end_seq, 14)
   assert.equal(doneSync.data.turns[0].dsh_turn, 1)
   assert.equal(doneSync.data.turns[0].answer, '第 1 轮已全部完成。')
-  assert.deepEqual(doneSync.data.turns[0].tools, [{ name: 'studio_edit_workflow', op: 'patch', ok: true }])
+  assert.deepEqual(doneSync.data.turns[0].tools, [{ name: 'studio_edit_workflow', op: 'patch', call_id: 'tc-r1', ok: true }])
 
   // Case (c): Exact skipped_turns when minEndSeq filters out already-synced earlier spans alongside > max_turns new turns!
   const manyLog = [

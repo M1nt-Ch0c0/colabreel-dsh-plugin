@@ -31,11 +31,15 @@ function makeObserverTestCtx(home) {
 
   function newAgent(id, preset = 'standard', createdAt = Date.now()) {
     const tools = new Map()
+    const sections = new Map()
     const contexts = new Map()
     const skills = new Map()
     const scopeApi = {
       tools: { register(tool) { tools.set(tool.name, tool) } },
-      systemPrompt: { context(entry) { contexts.set(entry.name, entry) } },
+      systemPrompt: {
+        section(entry) { sections.set(entry.name, entry) },
+        context(entry) { contexts.set(entry.name, entry) },
+      },
       skills: { register(skill) { skills.set(skill.name, skill) } },
     }
     let idleWaiters = []
@@ -43,6 +47,7 @@ function makeObserverTestCtx(home) {
       id,
       preset,
       tools,
+      sections,
       contexts,
       skills,
       status: 'idle',
@@ -56,6 +61,7 @@ function makeObserverTestCtx(home) {
           return {
             async dispose() {
               tools.clear()
+              sections.clear()
               contexts.clear()
               skills.clear()
             },
@@ -981,11 +987,11 @@ test('6. BridgeSessions keeps isOwnedAgent/isOwnedSession true across refreshToo
 
   releaseDispose()
   await refreshPromise
-  assert.equal(agent.contexts.get('colabreel:studio').text, 'Authoritative refreshed prompt v1.5')
+  assert.equal(agent.sections.get('colabreel:studio').text, 'Authoritative refreshed prompt v1.5')
 
   // Part B: Cold-restored Desktop session starts a turn BEFORE hello_ack arrives -> deferred whenIdle upgrade!
   bus.setRemoteBundle({ tools: null, systemPrompt: null, skills: null })
-  const sessions2 = new BridgeSessions(ctx, join(home, 'skills'))
+  const sessions2 = new BridgeSessions(ctx)
   t.after(() => sessions2.dispose())
 
   const coldId = 'wr_cold_busy'
@@ -1002,7 +1008,7 @@ test('6. BridgeSessions keeps isOwnedAgent/isOwnedSession true across refreshToo
     return origWhenIdle()
   }
   await ctx.emit('agent/created', { agent: coldResumed, source: 'resume' })
-  assert.notEqual(coldResumed.contexts.get('colabreel:studio').text, 'Prompt after hello_ack')
+  assert.notEqual(coldResumed.sections.get('colabreel:studio').text, 'Prompt after hello_ack')
 
   coldResumed.setRunning()
   // hello_ack arrives while coldResumed is running; call refreshTools() twice to verify deduplication.
@@ -1011,12 +1017,12 @@ test('6. BridgeSessions keeps isOwnedAgent/isOwnedSession true across refreshToo
   await sessions2.refreshTools()
   assert.equal(whenIdleSubscriptions, 1, 'deferred whenIdle refresh must be deduplicated')
   // Active turn scope must NOT be torn down while running.
-  assert.notEqual(coldResumed.contexts.get('colabreel:studio').text, 'Prompt after hello_ack')
+  assert.notEqual(coldResumed.sections.get('colabreel:studio').text, 'Prompt after hello_ack')
 
   // As soon as Desktop turn finishes and becomes idle, deferred restore upgrades tools & systemPrompt!
   coldResumed.setIdle()
   await delay(15)
-  assert.equal(coldResumed.contexts.get('colabreel:studio').text, 'Prompt after hello_ack')
+  assert.equal(coldResumed.sections.get('colabreel:studio').text, 'Prompt after hello_ack')
 })
 
 test('7. End-to-end apply(ctx) + reverse WebSocket streams host_turn frames, executes studio_* tools with incremented turn_epoch, and cleans ownership on forget', { timeout: 6000 }, async (t) => {

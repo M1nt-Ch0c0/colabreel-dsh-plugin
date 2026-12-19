@@ -10,12 +10,6 @@ import { fileURLToPath } from 'node:url'
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const TARGET = join(ROOT, 'lib', 'tool-schemas.mjs')
 
-const DEFAULT_BRIDGE_META = {
-  studio_rewrite_prompt: { timeout_ms: 180_000, image_blocks: true },
-  studio_run_status: { watch_timeout_arg: 'timeout_ms' },
-  studio_jobs: { watch_timeout_arg: 'timeout_ms' },
-}
-
 function parseArgs(argv) {
   let colabReelDir = resolve(ROOT, '..', 'ColabReel')
   let check = false
@@ -54,35 +48,15 @@ function loadFromColabReel(colabReelDir) {
   const script = `
 import json, sys
 sys.path.insert(0, sys.argv[1])
-from draw_studio.workflows.tool_schema import TOOLS
-bridge_map = {}
-try:
-    from draw_studio.workflows.dsh_daemon import tools_payload
-    for item in tools_payload():
-        if isinstance(item, dict) and isinstance(item.get("name"), str) and isinstance(item.get("bridge"), dict):
-            bridge_map[item["name"]] = item["bridge"]
-except Exception:
-    pass
-out = []
-for name, entry in TOOLS.items():
-    desc, schema = entry[0], entry[1]
-    item = {"name": name, "description": desc, "parameters": schema}
-    if name in bridge_map:
-        item["bridge"] = bridge_map[name]
-    out.append(item)
-print(json.dumps(out, ensure_ascii=False))
+from draw_studio.workflows.dsh_daemon import tools_payload
+print(json.dumps(tools_payload(), ensure_ascii=False))
 `
   const raw = execFileSync(py, ['-c', script, colabReelDir], {
     cwd: colabReelDir,
     encoding: 'utf8',
     maxBuffer: 10 * 1024 * 1024,
   })
-  const parsed = JSON.parse(raw)
-  return parsed.map((tool) => {
-    if (tool.bridge && typeof tool.bridge === 'object') return tool
-    const fallback = DEFAULT_BRIDGE_META[tool.name]
-    return fallback ? { ...tool, bridge: fallback } : tool
-  })
+  return JSON.parse(raw)
 }
 
 function formatModule(tools) {

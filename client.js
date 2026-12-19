@@ -263,7 +263,7 @@
       }
 
       function DetailView({ view } = {}) {
-        if (view === 'summary') return h('span', null, 'ColabReel 桥接 · 1.6.0')
+        if (view === 'summary') return h('span', null, 'ColabReel 桥接 · 1.7.0')
         return h(BridgePanel)
       }
 
