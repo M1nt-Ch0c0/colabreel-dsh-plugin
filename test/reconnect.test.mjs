@@ -140,7 +140,7 @@ function startWsServer() {
   }
 }
 
-test('hello advertises v1.5.0 capabilities (including host_turn_stream) and hello_ack syncs min_plugin_version, system_prompt, and skills', { timeout: 5000 }, async (t) => {
+test('hello advertises v1.6.0 capabilities (including host_turn_stream and session_sync) and hello_ack syncs min_plugin_version, system_prompt, and skills', { timeout: 5000 }, async (t) => {
   const srv = startWsServer()
   const url = await srv.listen()
   t.after(() => srv.close())
@@ -158,25 +158,26 @@ test('hello advertises v1.5.0 capabilities (including host_turn_stream) and hell
   client.start()
   const { hello, conn } = await srv.nextHello()
   assert.equal(hello.plugin_version, PLUGIN_VERSION)
-  assert.equal(PLUGIN_VERSION, '1.5.0')
+  assert.equal(PLUGIN_VERSION, '1.6.0')
   assert.deepEqual(hello.active_req_ids, [])
   assert.deepEqual(hello.active_host_turns, [])
   assert.equal(BRIDGE_CAPABILITIES.host_turn_stream, true)
+  assert.equal(BRIDGE_CAPABILITIES.session_sync, true)
   assert.deepEqual(hello.capabilities, BRIDGE_CAPABILITIES)
 
   const skills = [{ name: 'colabreel-workbench', description: 'Workbench skill', content: 'Always read context first.' }]
   conn.send({
     type: 'hello_ack',
     ok: true,
-    min_plugin_version: '1.5.0',
+    min_plugin_version: '1.6.0',
     system_prompt: 'Authoritative studio system prompt',
     skills,
   })
   conn.send({ type: 'ping', ts: 42 })
   assert.deepEqual(await conn.nextMessage(), { type: 'pong', ts: 42 })
 
-  assert.equal(client.minPluginVersion, '1.5.0')
-  assert.equal(client.snapshot().minPluginVersion, '1.5.0')
+  assert.equal(client.minPluginVersion, '1.6.0')
+  assert.equal(client.snapshot().minPluginVersion, '1.6.0')
   assert.equal(client.remoteSystemPrompt, 'Authoritative studio system prompt')
   assert.deepEqual(client.remoteSkills, skills)
   assert.equal(configSyncs.length, 1)

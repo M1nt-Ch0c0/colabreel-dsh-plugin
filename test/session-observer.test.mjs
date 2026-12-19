@@ -386,11 +386,22 @@ test('1. Studio /goal command + 0ms race & async multi-round goal-round-driver c
     },
     (ev) => studioCmdEvents.push(ev),
   )
+  const createdAt = ctx.agents.get(sid).session.header.createdAt
   assert.equal(cmdRes.ok, true)
   assert.equal(studioCmdEvents[0].type, 'session')
+  assert.equal(studioCmdEvents[0].dsh_created_at, createdAt)
   assert.deepEqual(studioCmdEvents.at(-1), {
     type: 'done',
     message: 'Goal created\nStatus: active\nRounds: 0/256',
+    dsh_created_at: createdAt,
+    dsh_start_seq: 0,
+    dsh_end_seq: 2,
+  })
+  assert.deepEqual(cmdRes.data, {
+    settled: true,
+    dsh_created_at: createdAt,
+    dsh_start_seq: 0,
+    dsh_end_seq: 2,
   })
 
   await round1Finished
@@ -412,6 +423,9 @@ test('1. Studio /goal command + 0ms race & async multi-round goal-round-driver c
     user: '继续执行目标',
     origin: 'goal',
     model: 'deepseek-reasoner',
+    dsh_created_at: createdAt,
+    dsh_start_seq: 1,
+    dsh_turn: 1,
   })
   assert.ok(round1Frames.some((f) => f.event.type === 'thinking_delta' && f.event.text === '先读取工作台上下文'))
   // Streamed reasoning in step 1 must NOT emit a duplicate full `thinking` block.
@@ -422,7 +436,14 @@ test('1. Studio /goal command + 0ms race & async multi-round goal-round-driver c
   assert.ok(round1Frames.some((f) => f.event.type === 'tool_call' && f.event.name === 'studio_edit_workflow'))
   assert.ok(round1Frames.some((f) => f.event.type === 'tool_result' && f.event.summary === '已写入 3 个分镜节点'))
   assert.ok(round1Frames.some((f) => f.event.type === 'usage' && f.event.hit === 64 && f.event.miss === 16))
-  assert.deepEqual(round1Frames.at(-1).event, { type: 'done', message: '第 1 轮分镜骨架已完成。' })
+  assert.deepEqual(round1Frames.at(-1).event, {
+    type: 'done',
+    message: '第 1 轮分镜骨架已完成。',
+    dsh_created_at: createdAt,
+    dsh_start_seq: 1,
+    dsh_end_seq: 14,
+    dsh_turn: 1,
+  })
 
   assert.deepEqual(round2Frames.map((f) => f.seq), [0, 1])
   assert.deepEqual(round2Frames[0].event, {
@@ -430,8 +451,18 @@ test('1. Studio /goal command + 0ms race & async multi-round goal-round-driver c
     user: '继续执行目标',
     origin: 'goal',
     model: 'deepseek-reasoner',
+    dsh_created_at: createdAt,
+    dsh_start_seq: 15,
+    dsh_turn: 2,
   })
-  assert.deepEqual(round2Frames[1].event, { type: 'done', message: '第 2 轮已完成全部润色并结束目标。' })
+  assert.deepEqual(round2Frames[1].event, {
+    type: 'done',
+    message: '第 2 轮已完成全部润色并结束目标。',
+    dsh_created_at: createdAt,
+    dsh_start_seq: 15,
+    dsh_end_seq: 19,
+    dsh_turn: 2,
+  })
 })
 
 test('2. Direct DSH Desktop prompts, image/retry/waking triggers, standalone host commands (/goal pause, /compact), forked session projection, and foreign session isolation', async (t) => {
@@ -580,15 +611,17 @@ test('2. Direct DSH Desktop prompts, image/retry/waking triggers, standalone hos
   assert.equal(startedEvents[3].event.user, '自动继续')
   assert.equal(startedEvents[4].event.user, '继续对话')
 
+  const ownedCreatedAt = ownedAgent.session.header.createdAt
   assert.deepEqual(startedEvents[5].event, {
     type: 'started',
     user: '/goal pause',
     origin: 'host',
     model: 'deepseek-reasoner',
     command: { name: 'goal', args: 'pause', source: 'command' },
+    dsh_created_at: ownedCreatedAt,
   })
   const pauseDone = hostFrames.find((f) => f.turnId === startedEvents[5].turnId && f.seq === 1)
-  assert.deepEqual(pauseDone.event, { type: 'done', message: 'Goal paused' })
+  assert.deepEqual(pauseDone.event, { type: 'done', message: 'Goal paused', dsh_created_at: ownedCreatedAt })
 
   assert.deepEqual(startedEvents[6].event, {
     type: 'started',
@@ -596,9 +629,10 @@ test('2. Direct DSH Desktop prompts, image/retry/waking triggers, standalone hos
     origin: 'host',
     model: 'deepseek-reasoner',
     command: { name: 'compact', args: '', source: 'command' },
+    dsh_created_at: ownedCreatedAt,
   })
   const compactErr = hostFrames.find((f) => f.turnId === startedEvents[6].turnId && f.seq === 1)
-  assert.deepEqual(compactErr.event, { type: 'error', code: 'model_error', message: 'No compactable history' })
+  assert.deepEqual(compactErr.event, { type: 'error', code: 'model_error', message: 'No compactable history', dsh_created_at: ownedCreatedAt })
 
   assert.equal(startedEvents[7].sessionId, 'session-fork-1')
   assert.equal(startedEvents[7].event.user, '在分叉会话里继续编辑')
@@ -669,8 +703,14 @@ test('3. Back-to-back turns without agent.status dropping to idle: Turn 1 (Studi
   )
   // Turn 1 MUST have resolved BEFORE Turn 2 even finished (`turn2Gate` is still locked and `agent.status === 'running'`)!
   assert.equal(turn1Res.ok, true)
+  const b2bCreatedAt = ctx.agents.get(sid).session.header.createdAt
   assert.equal(ctx.agents.get(sid).status, 'running')
-  assert.deepEqual(studioEvents.at(-1), { type: 'done', message: 'Studio Turn 1 Answer' })
+  assert.deepEqual(studioEvents.at(-1), {
+    type: 'done',
+    message: 'Studio Turn 1 Answer',
+    dsh_created_at: b2bCreatedAt,
+    dsh_turn: 1,
+  })
 
   await turn2Started.promise
   assert.equal(hostFrames.length, 1)
@@ -682,7 +722,12 @@ test('3. Back-to-back turns without agent.status dropping to idle: Turn 1 (Studi
   turn2Gate.resolve()
   await ctx.agents.get(sid).whenIdle()
   assert.equal(studioEvents.length, 2, 'Turn 2 must not emit any extra events onto settled Turn 1')
-  assert.deepEqual(hostFrames.at(-1).event, { type: 'done', message: 'Desktop Turn 2 Answer' })
+  assert.deepEqual(hostFrames.at(-1).event, {
+    type: 'done',
+    message: 'Desktop Turn 2 Answer',
+    dsh_created_at: b2bCreatedAt,
+    dsh_turn: 2,
+  })
 })
 
 test('4. stopTurn cancels an active /goal round AND pauses an armed /goal during the inter-round idle gap', async (t) => {
@@ -731,7 +776,13 @@ test('4. stopTurn cancels an active /goal round AND pauses an armed /goal during
   assert.deepEqual(stopActive, { ok: true, status: 204, data: { state: 'cancelled' } })
   assert.deepEqual(ctx.pauseCalls, [{ sessionId: sid, id: 'goal-run', revision: 2 }])
   assert.deepEqual(agent.cancelCauses, [{ kind: 'user' }])
-  assert.deepEqual(hostFrames.at(-1).event, { type: 'error', code: 'turn_stopped', message: '已停止生成' })
+  assert.deepEqual(hostFrames.at(-1).event, {
+    type: 'error',
+    code: 'turn_stopped',
+    message: '已停止生成',
+    dsh_created_at: agent.session.header.createdAt,
+    dsh_turn: 2,
+  })
 
   // B. Stop during the 10-50ms `sessions.flush()` inter-round gap (`agent.status === 'idle'`, no open turn,
   //    but `goal.phase === 'active' && goal.activation === 'armed'`).
@@ -1114,7 +1165,12 @@ test('7. End-to-end apply(ctx) + reverse WebSocket streams host_turn frames, exe
   assert.equal(doneFrame.type, 'host_turn')
   assert.equal(doneFrame.turn_id, startedFrame.turn_id)
   assert.equal(doneFrame.seq, 1)
-  assert.deepEqual(doneFrame.event, { type: 'done', message: '自动目标完成。' })
+  assert.deepEqual(doneFrame.event, {
+    type: 'done',
+    message: '自动目标完成。',
+    dsh_created_at: agent.session.header.createdAt,
+    dsh_turn: 2,
+  })
   assert.equal(getTurnEpoch(sid), 2, 'observed host_turn end must also increment turnEpochs')
 })
 
@@ -1658,7 +1714,12 @@ test('11. Foreign agent/inbox/spliced ahead of sc.prompt admission (and async ch
   // Studio turn MUST receive ONLY Turn 4's question & answer ('工作台专属回复')!
   assert.ok(studioEvents.some((e) => e.type === 'question' && e.questions[0]?.id === 'sq'))
   assert.equal(studioEvents.some((e) => e.type === 'question' && e.questions[0]?.id === 'fq'), false)
-  assert.deepEqual(studioEvents.at(-1), { type: 'done', message: '工作台专属回复' })
+  assert.deepEqual(studioEvents.at(-1), {
+    type: 'done',
+    message: '工作台专属回复',
+    dsh_created_at: agent.session.header.createdAt,
+    dsh_turn: 4,
+  })
 
   // SessionObserver MUST have projected BOTH foreign Turn 2 and foreign Turn 3, and NOT Studio Turn 4!
   const hostStarts = hostFrames.filter((f) => f.event.type === 'started').map((f) => f.event.user)
