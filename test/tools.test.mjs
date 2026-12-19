@@ -29,12 +29,12 @@ test('the scoped tool plugin registers and executes Studio tools with only the t
   assert.doesNotMatch('x'.repeat(97), new RegExp(key.pattern))
   assert.deepEqual(calls, [])
 
-  const exec = { agent: { id: session }, signal }
+  const exec = { agent: { id: session }, signal, callId: 'host-42' }
   const args = { op: 'inspect' }
   const value = await registered.get('studio_read_workflow').execute(args, exec)
   assert.deepEqual(JSON.parse(value), { ok: true })
   assert.deepEqual(calls, [
-    ['/tool', { name: 'studio_read_workflow', args, session_id: session, turn_epoch: 3 }],
+    ['/tool', { name: 'studio_read_workflow', args, session_id: session, turn_epoch: 3, call_id: 'host-42' }],
   ])
 })
 
@@ -87,6 +87,7 @@ test('synced remote tools from bridgeBus take precedence and watch timeout_ms ex
     {
       name: 'studio_jobs',
       description: 'synced watch tool',
+      bridge: { watch_timeout_arg: 'timeout_ms' },
       parameters: { type: 'object', properties: { op: { type: 'string' }, timeout_ms: { type: 'integer' } }, required: ['op'] },
     },
   ]
@@ -203,8 +204,8 @@ test('tool.bridge metadata drives timeout/image_blocks/watch_timeout_arg, is str
   ])
 })
 
-test('bundled STUDIO_TOOLS aligns with all 26 ColabReel tools and H3 skill removes duplicate references & stale metadata', async () => {
-  const { existsSync, readFileSync } = await import('node:fs')
+test('bundled STUDIO_TOOLS aligns with all 26 ColabReel tools and only the host provides skill bodies', async () => {
+  const { existsSync } = await import('node:fs')
   assert.equal(STUDIO_TOOLS.length, 26)
   const byName = new Map(STUDIO_TOOLS.map((item) => [item.name, item]))
 
@@ -219,9 +220,7 @@ test('bundled STUDIO_TOOLS aligns with all 26 ColabReel tools and H3 skill remov
   assert.equal(byName.get('studio_edit_media').parameters.properties.end_s.exclusiveMinimum, 0)
 
   assert.equal(existsSync(new URL('../skills/h3-prompt-writing/references', import.meta.url)), false)
-  const h3Skill = readFileSync(new URL('../skills/h3-prompt-writing/SKILL.md', import.meta.url), 'utf8')
-  assert.doesNotMatch(h3Skill, /openai\.yaml/)
-  assert.doesNotMatch(h3Skill, /4–15 seconds/)
-  assert.match(h3Skill, /124–345/)
+  assert.equal(existsSync(new URL('../skills/h3-prompt-writing/SKILL.md', import.meta.url)), false)
+  assert.equal(existsSync(new URL('../skills/image-prompt-writing/SKILL.md', import.meta.url)), false)
 })
 

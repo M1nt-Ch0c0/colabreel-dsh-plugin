@@ -140,7 +140,7 @@ function startWsServer() {
   }
 }
 
-test('hello advertises v1.6.0 capabilities (including host_turn_stream and session_sync) and hello_ack syncs min_plugin_version, system_prompt, and skills', { timeout: 5000 }, async (t) => {
+test('hello advertises native context capabilities (including host_turn_stream and session_sync) and hello_ack syncs min_plugin_version, system_prompt, and skills', { timeout: 5000 }, async (t) => {
   const srv = startWsServer()
   const url = await srv.listen()
   t.after(() => srv.close())
@@ -158,7 +158,7 @@ test('hello advertises v1.6.0 capabilities (including host_turn_stream and sessi
   client.start()
   const { hello, conn } = await srv.nextHello()
   assert.equal(hello.plugin_version, PLUGIN_VERSION)
-  assert.equal(PLUGIN_VERSION, '1.6.0')
+  assert.equal(BRIDGE_CAPABILITIES.native_context, true)
   assert.deepEqual(hello.active_req_ids, [])
   assert.deepEqual(hello.active_host_turns, [])
   assert.equal(BRIDGE_CAPABILITIES.host_turn_stream, true)

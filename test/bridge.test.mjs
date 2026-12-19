@@ -157,7 +157,10 @@ function makeFakeCtx(home, webServer) {
     const skills = new Map()
     const scope = {
       tools: { register(tool) { assert.ok(!tools.has(tool.name)); tools.set(tool.name, tool) } },
-      systemPrompt: { context(entry) { contexts.set(entry.name, entry) } },
+      systemPrompt: {
+        section(entry) { contexts.set(entry.name, { ...entry, channel: 'section' }) },
+        context(entry) { contexts.set(entry.name, { ...entry, channel: 'context' }) },
+      },
       skills: { register(skill) { skills.set(skill.name, skill) } },
     }
     const agent = {
@@ -192,7 +195,8 @@ function makeFakeCtx(home, webServer) {
         await emit('agent/created', { agent, source: 'startup' })
         return { sessionId, agentPreset: agent.preset }
       },
-      prompt: async ({ sessionId }) => {
+      prompt: async ({ sessionId, requestId }) => {
+        await emit('agent/inbox/claimed', { agent: agents.get(sessionId), message: { source: { kind: 'user', rpcId: requestId } } })
         await emit('session/event', { id: sessionId }, { type: 'assistant/message', data: { message: {
           content: '已完成分镜调整。', usage: { cacheReadTokens: 8, inputTokens: 4 },
         } } })
@@ -271,8 +275,8 @@ test('writing prompts and labelled reference images are submitted to the selecte
     { label: 'First Frame', data_b64: 'iVBORw0KGgo=' },
   ] }, () => {})
   assert.deepEqual(seen.map(r => r.sessionId), [sessionId, sessionId])
-  assert.match(seen[0].content[0].text, /workflow instructions[\s\S]*只输出含 scenes 的分镜 JSON。/)
-  assert.deepEqual(seen[1].content, [{ type: 'text', text: '[当前界面上下文] image instructions\n\n按首帧改写' }, { type: 'text', text: 'First Frame' },
+  assert.equal(seen[0].content[0].text, '只输出含 scenes 的分镜 JSON。')
+  assert.deepEqual(seen[1].content, [{ type: 'text', text: '按首帧改写' }, { type: 'text', text: 'First Frame' },
     { type: 'image', attachment }])
 })
 
@@ -293,6 +297,7 @@ test('only the active workbench turn redirects ask_user_question to a chat reply
   const prompt = controller.prompt
   controller.prompt = async request => {
     const agent = ctx.root.get('agents').get(request.sessionId)
+    await ctx.emit('agent/inbox/claimed', { agent, message: { source: { kind: 'user', rpcId: request.requestId } } })
     const [check] = guards
     assert.match(check({ agent, name: 'ask_user_question' }), /最终回复/)
     assert.equal(check({ agent: {}, name: 'ask_user_question' }), undefined)
@@ -323,6 +328,7 @@ test('a Studio prompt restores its archived host session and reports a rejected 
   let rejectStep = false
   controller.prompt = async request => {
     if (!archived.has(request.sessionId) && !rejectStep) return prompt(request)
+    await ctx.emit('agent/inbox/claimed', { agent: ctx.root.get('agents').get(request.sessionId), message: { source: { kind: 'user', rpcId: request.requestId } } })
     await ctx.emit('session/event', { id: request.sessionId }, { type: 'turn/end', data: { reason: { kind: 'blocked' } } })
     return { accepted: true }
   }
@@ -562,8 +568,9 @@ test('bridge origin follows one session across modes, reload and resume', async 
   assert.equal(explicit.agent.preset, 'standard')
   for (const { agent } of [bridge, explicit]) {
     assert.ok(agent.tools.has('studio_read_context'))
-    assert.equal(agent.contexts.get('colabreel:studio').required, true)
-    assert.deepEqual([...agent.skills.keys()].sort(), ['h3-prompt-writing', 'image-prompt-writing'])
+    assert.equal(agent.contexts.get('colabreel:studio').channel, 'section')
+    assert.equal(agent.contexts.get('colabreel:stage').channel, 'context')
+    assert.equal(agent.skills.size, 0)
   }
   assert.equal((await first.sessions.resolve(controller, 'studio-a')).state, 'reused')
   assert.equal((await first.sessions.resolve(controller, 'native')).error.code, 'invalid_argument')
@@ -707,8 +714,9 @@ test('a workbench question pauses the deadline and resumes or stops its original
   t.after(() => handlers.dispose())
   const session = 'cr_' + 'e'.repeat(32)
   const sc = ctx.root.get('sessionController')
-  sc.prompt = async ({ sessionId }) => {
+  sc.prompt = async ({ sessionId, requestId }) => {
     const agent = ctx.root.get('agents').get(sessionId)
+    await ctx.emit('agent/inbox/claimed', { agent, message: { source: { kind: 'user', rpcId: requestId } } })
     agent.status = 'running'
     const question = ctx.ask({ agent, questions: [{ id: 'style', question: '选择风格', options: [{ label: '写实' }] }] })
     agent.whenIdle = async () => {
@@ -783,7 +791,10 @@ test('DSH 0.3.0 / Cordis 4.2 contract: strict proxy without .root, modelControll
     const skills = new Map()
     const scope = {
       tools: { register(tool) { tools.set(tool.name, tool) } },
-      systemPrompt: { context(entry) { contexts.set(entry.name, entry) } },
+      systemPrompt: {
+        section(entry) { contexts.set(entry.name, { ...entry, channel: 'section' }) },
+        context(entry) { contexts.set(entry.name, { ...entry, channel: 'context' }) },
+      },
       skills: { register(skill) { skills.set(skill.name, skill) } },
     }
     const agent = {
@@ -844,6 +855,7 @@ test('DSH 0.3.0 / Cordis 4.2 contract: strict proxy without .root, modelControll
         return { sessionId, agentPreset: agent.preset }
       },
       prompt: async (request) => {
+        emit('agent/inbox/claimed', { agent: agents.get(request.sessionId), message: { source: { kind: 'user', rpcId: request.requestId } } })
         seenPrompts.push(request)
         return await promptBehavior(request)
       },
@@ -1217,8 +1229,9 @@ test('turn deadline cancels the DSH agent with a valid AgentCancelCause', { time
   t.after(() => handlers.dispose())
   const sc = ctx.root.get('sessionController')
   const causes = []
-  sc.prompt = async ({ sessionId }) => {
+  sc.prompt = async ({ sessionId, requestId }) => {
     const agent = ctx.root.get('agents').get(sessionId)
+    await ctx.emit('agent/inbox/claimed', { agent, message: { source: { kind: 'user', rpcId: requestId } } })
     agent.status = 'running'
     const idle = Promise.withResolvers()
     agent.whenIdle = () => idle.promise

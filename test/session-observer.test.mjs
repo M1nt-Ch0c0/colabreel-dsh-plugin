@@ -9,6 +9,7 @@ import test from 'node:test'
 import { ColabReelBridgeClient } from '../lib/bridge-client.mjs'
 import { BridgeSessions } from '../lib/bridge-sessions.mjs'
 import { writeStoredConfig } from '../lib/config.mjs'
+import { classifyUserMessage } from '../lib/session-observer.mjs'
 import { createHandlers } from '../lib/handlers.mjs'
 import { apply } from '../lib/index.mjs'
 import { getBridgeBus, getSessionTurnEpochs, getTurnEpoch } from '../lib/shared.mjs'
@@ -35,7 +36,10 @@ function makeObserverTestCtx(home) {
     const skills = new Map()
     const scopeApi = {
       tools: { register(tool) { tools.set(tool.name, tool) } },
-      systemPrompt: { context(entry) { contexts.set(entry.name, entry) } },
+      systemPrompt: {
+        section(entry) { contexts.set(entry.name, { ...entry, channel: 'section' }) },
+        context(entry) { contexts.set(entry.name, { ...entry, channel: 'context' }) },
+      },
       skills: { register(skill) { skills.set(skill.name, skill) } },
     }
     let idleWaiters = []
@@ -144,6 +148,11 @@ function makeObserverTestCtx(home) {
     goalsService,
     pauseCalls,
     emit,
+    preStep(payload) {
+      const steps = [...(listeners.get('agent/pre-step') ?? [])]
+      const next = async () => steps.length ? steps.shift()(payload, next) : { kind: 'enter', messages: payload.messages }
+      return next()
+    },
     newAgent,
     inject() {},
     effect(setup) { disposers.push(setup()) },
@@ -1150,6 +1159,7 @@ test('7. End-to-end apply(ctx) + reverse WebSocket streams host_turn frames, exe
     name: 'studio_read_context',
     args: {},
     session_id: sid,
+    turn_id: startedFrame.turn_id,
     turn_epoch: 1,
   })
   conn.send({ type: 'rpc_from_studio', req_id: rpcFrame.req_id, ok: true, result: { steps: ['shot_1'] } })
@@ -1728,3 +1738,122 @@ test('11. Foreign agent/inbox/spliced ahead of sc.prompt admission (and async ch
   assert.deepEqual(hostDones, ['桌面消息 A 回复', '桌面消息 B 回复'])
 })
 
+
+test('claim identity owns the stage and instructions, including a desktop turn ahead of it', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-native-claim-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeObserverTestCtx(home)
+  const host = []
+  const handlers = createHandlers(ctx, { onHostTurn: (_sid, _id, _seq, e) => host.push(e) })
+  t.after(() => handlers.dispose())
+  const user = '[当前界面上下文] 工作区=workflow\n\n这是原文\n\n写作要求\n也属于原文'
+  const sid = 'native-claim'
+  const seen = []
+  const turnId = 'b'.repeat(32)
+  const controller = ctx.services.get('sessionController')
+  controller.prompt = async ({ sessionId, requestId, content }) => {
+    const agent = ctx.agents.get(sessionId)
+    const stage = agent.contexts.get('colabreel:stage').text
+    const session = (type, data, seq) => ctx.emit('session/event', agent.session, { type, data, seq })
+    const preStep = (turn, messages) => ctx.preStep({ agent, turn, messages })
+    assert.equal(stage(), '')
+    seen.push({ requestId, content })
+    for (const [turn, rpcId] of [[1, 'foreign'], [2, requestId], [3, 'later']]) {
+      const msg = { role: 'user', content: turn === 2 ? content : 'desktop', source: { kind: 'user', rpcId } }
+      await session('turn/start', { turn }, turn * 10)
+      await ctx.emit('agent/inbox/claimed', { agent, turn, message: msg })
+      assert.equal(stage(), turn === 2 ? 'stage-A' : '')
+      const decision = await preStep(turn, [msg])
+      if (turn === 2) {
+        assert.deepEqual(decision.messages.map(m => m.source.kind), ['user', 'colabreel'])
+        const extra = decision.messages[1]
+        assert.deepEqual(extra.source.sections, [
+          { name: 'colabreel:history', text: '[{"user":"one"}]' },
+          { name: 'colabreel:instructions', text: 'write JSON' },
+        ])
+        assert.equal(extra.source.form, 'snapshot')
+        assert.equal((await preStep(turn, [])).messages.length, 0)
+      } else assert.deepEqual(decision.messages, [msg])
+      await session('user/message', msg, turn * 10 + 1)
+      await session('assistant/message', { turn, step: 1, message: { content: 'result-' + turn } }, turn * 10 + 2)
+      await session('turn/end', { turn, reason: { kind: 'completed' } }, turn * 10 + 3)
+      assert.equal(stage(), '')
+    }
+    return { accepted: true }
+  }
+  const studio = []
+  await handlers.runTurn({ session_id: sid, turn_id: turnId, message: user, context_note: 'stage-A',
+    turn_instructions: 'write JSON', history: [{ user: 'one' }] }, e => studio.push(e))
+  assert.equal(studio.at(-1).message, 'result-2', JSON.stringify(studio.at(-1)))
+  assert.deepEqual(seen[0].content, [{ type: 'text', text: user }])
+  assert.equal(studio.at(-1).dsh_start_seq, 20)
+  assert.equal(studio.at(-1).dsh_end_seq, 23)
+  assert.deepEqual(host.filter(e => e.type === 'done').map(e => e.message), ['result-1', 'result-3'])
+  const projected = classifyUserMessage({ type: 'user/message', data: { role: 'user', content: seen[0].content,
+    source: { kind: 'user', rpcId: seen[0].requestId } } }, { stripStudioPrefix: true })
+  assert.equal(projected.user, user)
+  assert.equal(projected.rpcId, turnId)
+  assert.equal(projected.origin, 'studio')
+})
+
+test('selectModel updates owned agents only, including delayed selection after idle', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-native-selection-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeObserverTestCtx(home)
+  const handlers = createHandlers(ctx)
+  t.after(() => handlers.dispose())
+  const own = ctx.newAgent('studio')
+  const foreign = ctx.newAgent('foreign')
+  const delayed = ctx.newAgent('delayed')
+  handlers.sessions.remember(own)
+  handlers.sessions.remember(delayed)
+  delayed.setRunning()
+  const changed = []
+  for (const a of [own, foreign, delayed]) a.model.select = () => changed.push(a.id)
+  assert.equal((await handlers.selectModel({provider:'deepseek', model:'deepseek-reasoner'})).ok, true)
+  handlers.sessions.forget(delayed.id)
+  delayed.setIdle()
+  await Promise.resolve()
+  assert.deepEqual(changed, ['studio'])
+})
+
+test('a targeted stop retracts only the queued Studio prompt, including during attachment admission', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-targeted-stop-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeObserverTestCtx(home)
+  const handlers = createHandlers(ctx, { abortGraceMs: 5 })
+  t.after(() => handlers.dispose())
+  const sid = 'native-stop'
+  const sc = ctx.services.get('sessionController')
+  const turnId = 'e'.repeat(32)
+  const removals = []
+  const responses = []
+  sc.updateQueue = async req => {
+    removals.push(req)
+    const queue = ctx.agents.get(sid).inbox.nextTurn
+    queue.splice(queue.findIndex(m => m.id === req.itemId), 1)
+    return { accepted: true }
+  }
+  sc.prompt = async ({ requestId }) => {
+    const agent = ctx.agents.get(sid)
+    agent.setRunning()
+    const session = (type, data) => ctx.emit('session/event', agent.session, { type, data })
+    await session('turn/start', { turn: 1 })
+    await session('user/message', { role: 'user', content: 'desktop', source: { kind: 'user', rpcId: 'other' } })
+    agent.inbox = { nextTurn: [{ id: 'desk', source: { rpcId: 'later' } }] }
+    responses.push(await handlers.stopTurn({ session_id: sid, turn_id: 'a'.repeat(32) }))
+    responses.push(await handlers.stopTurn({ session_id: sid, turn_id: turnId }))
+    // A controller only tests its signal before async attachment admission.
+    agent.inbox.nextTurn.push({ id: 'ours', source: { kind: 'user', rpcId: requestId } })
+    agent.setIdle()
+    return { accepted: true }
+  }
+  const events = []
+  await handlers.runTurn({ session_id: sid, turn_id: turnId, message: 'queued' }, e => events.push(e))
+  const agent = ctx.agents.get(sid)
+  assert.deepEqual(agent.cancelCauses, [])
+  assert.deepEqual(responses.map(r => r.data.state), ['unconfirmed', 'cancelled'])
+  assert.deepEqual(removals, [{ sessionId: sid, itemId: 'ours', action: { kind: 'remove' } }])
+  assert.deepEqual(agent.inbox.nextTurn.map(m => m.id), ['desk'])
+  assert.equal(events.at(-1).code, 'turn_stopped')
+})

@@ -35,7 +35,10 @@ function makeSyncTestCtx(home) {
     const skills = new Map()
     const scopeApi = {
       tools: { register(tool) { tools.set(tool.name, tool) } },
-      systemPrompt: { context(entry) { contexts.set(entry.name, entry) } },
+      systemPrompt: {
+        section(entry) { contexts.set(entry.name, { ...entry, channel: 'section' }) },
+        context(entry) { contexts.set(entry.name, { ...entry, channel: 'context' }) },
+      },
       skills: { register(skill) { skills.set(skill.name, skill) } },
     }
     let idleWaiters = []
@@ -445,10 +448,11 @@ test('1. Live seq provenance stamping across prompt, handoff race, unended abort
 
   // C. Abort past abortGraceMs before turn/end MUST omit dsh_end_seq so cursor never skips an unended turn!
   const abortAc = new AbortController()
-  sc.prompt = async ({ sessionId }) => {
+  sc.prompt = async ({ sessionId, requestId }) => {
     const agent = ctx.agents.get(sessionId)
     agent.setRunning()
     await ctx.emit('session/event', agent.session, { type: 'turn/start', seq: 13, data: { turn: 3 } })
+    await ctx.emit('agent/inbox/claimed', { agent, message: { source: { kind: 'user', rpcId: requestId } }, turn: 3 })
     setTimeout(() => abortAc.abort(), 10)
     return { accepted: true }
   }
@@ -769,7 +773,7 @@ test('3. surfaceOp: replace immunity (/compact + toolResultPruner) & expanded sy
   assert.equal(turn.origin, 'host')
   assert.equal(turn.model, 'deepseek-reasoner')
   assert.equal(turn.answer, '已完成镜头调整。')
-  assert.deepEqual(turn.tools, [{ name: 'studio_read_context', ok: true }])
+  assert.deepEqual(turn.tools, [{ call_id: 'c1', name: 'studio_read_context', ok: true }])
   const toolBlocks = turn.blocks.filter((b) => b.type === 'tool')
   assert.equal(toolBlocks.length, 1)
   assert.equal(toolBlocks[0].summary, 'Loaded 4 shots', 'pruned replacement must not overwrite or duplicate tool result')
@@ -864,7 +868,7 @@ test('4. Cold interrupted + TOOL_NOT_STARTED recovery, all 7 TurnEndReason kinds
   assert.equal(t1.turn_end_reason, 'interrupted')
   assert.equal(t1.rpc_id, 'a'.repeat(32))
   assert.equal(t1.origin, 'studio')
-  assert.deepEqual(t1.tools, [{ name: 'studio_edit_workflow', op: 'patch', ok: false }])
+  assert.deepEqual(t1.tools, [{ call_id: 'tc-not-started', name: 'studio_edit_workflow', op: 'patch', ok: false }])
   const crashedToolBlock = t1.blocks.find((b) => b.type === 'tool' && b.call_id === 'tc-not-started')
   assert.ok(crashedToolBlock, 'TOOL_NOT_STARTED result must be recovered from assistantToolCalls')
   assert.equal(crashedToolBlock.op, 'patch')
@@ -1338,10 +1342,10 @@ test('8. Studio prompt wrapper stripping (modern, legacy skill_content, prior JS
   assert.equal(turn.origin, 'studio')
   assert.equal(turn.user, '把第二个镜头改成特写')
   assert.deepEqual(turn.tools, [
-    { name: 'studio_edit_workflow', op: 'replace_steps', ok: true },
-    { name: 'studio_rewrite_prompt', ok: true },
-    { name: 'studio_read_media', ok: true },
-    { name: 'studio_edit_media', ok: false },
+    { call_id: 'st-1', name: 'studio_edit_workflow', op: 'replace_steps', ok: true },
+    { call_id: 'st-2', name: 'studio_rewrite_prompt', ok: true },
+    { call_id: 'st-3', name: 'studio_read_media', ok: true },
+    { call_id: 'st-4', name: 'studio_edit_media', ok: false },
   ])
   const serialized = JSON.stringify(turn)
   assert.equal(serialized.includes('sk-live-secret'), false)
@@ -1584,7 +1588,7 @@ test('10. Straddling /goal 0ms race (completed + live open), minEndSeq skipped_t
   assert.equal(doneSync.data.turns[0].dsh_end_seq, 14)
   assert.equal(doneSync.data.turns[0].dsh_turn, 1)
   assert.equal(doneSync.data.turns[0].answer, '第 1 轮已全部完成。')
-  assert.deepEqual(doneSync.data.turns[0].tools, [{ name: 'studio_edit_workflow', op: 'patch', ok: true }])
+  assert.deepEqual(doneSync.data.turns[0].tools, [{ call_id: 'tc-r1', name: 'studio_edit_workflow', op: 'patch', ok: true }])
 
   // Case (c): Exact skipped_turns when minEndSeq filters out already-synced earlier spans alongside > max_turns new turns!
   const manyLog = [
@@ -1643,3 +1647,19 @@ test('10. Straddling /goal 0ms race (completed + live open), minEndSeq skipped_t
   assert.equal(seedRes.turns[0].answer, 'recovered')
 })
 
+
+test('an unmarked user instruction and repeated tool deliveries survive a legacy id', () => {
+  const original = '[当前界面上下文] literal\n\n请按技能 word 执行。'
+  const call = { type: 'tool/call', data: { turn: 1, step: 1, callId: 'one', name: 'studio_read_context' } }
+  const result = { type: 'tool/result', data: { turn: 1, step: 1, message: { toolCallId: 'one', content: 'ok' } } }
+  const events = [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'user/message', data: { role: 'user', content: original, source: { kind: 'user', rpcId: 'c'.repeat(32) } } },
+    call, result, call, result, call,
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ].map((e, seq) => ({ ...e, seq }))
+  const [turn] = projectEventsToTurns(events, { header: { createdAt: 1000 } }).turns
+  assert.equal(turn.user, original)
+  assert.deepEqual(turn.tools, [{ name: 'studio_read_context', call_id: 'one', ok: true }])
+  assert.deepEqual(turn.blocks.filter(b => b.type === 'tool').map(b => b.ok), [true])
+})

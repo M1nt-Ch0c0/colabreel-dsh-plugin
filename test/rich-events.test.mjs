@@ -25,7 +25,10 @@ function makeRichCtx(home) {
     let scopeDisposed = 0
     const scopeApi = {
       tools: { register(tool) { tools.set(tool.name, tool) } },
-      systemPrompt: { context(entry) { contexts.set(entry.name, entry) } },
+      systemPrompt: {
+        section(entry) { contexts.set(entry.name, { ...entry, channel: 'section' }) },
+        context(entry) { contexts.set(entry.name, { ...entry, channel: 'context' }) },
+      },
       skills: { register(skill) { skills.set(skill.name, skill) } },
     }
     const agent = {
@@ -126,7 +129,8 @@ test('rich DSH 0.3.0-rc.3 events: text_delta, thinking_delta/thinking, assistant
 
   const sid = 'cr_' + 'a'.repeat(32)
   const sc = ctx.services.get('sessionController')
-  sc.prompt = async ({ sessionId }) => {
+  sc.prompt = async ({ sessionId, requestId }) => {
+    await ctx.emit('agent/inbox/claimed', { agent: ctx.agents.get(sessionId), message: { source: { kind: 'user', rpcId: requestId } } })
     const agent = ctx.agents.get(sessionId)
     // Step 1: streamed reasoning-delta + text-delta + tool-call -> committed assistant/message
     await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: 'att-1', revision: 1, turn: 1, step: 1 } })
@@ -246,7 +250,8 @@ test('rich DSH 0.3.0-rc.3 events: text_delta, thinking_delta/thinking, assistant
   assert.deepEqual(events.at(-1), { type: 'done', message: 'All edits finished.', dsh_created_at: createdAt })
 
   // Verify DSH 0.3.0 TurnEndReason { kind: 'error', error: { message } } surfaces exact message.
-  sc.prompt = async ({ sessionId }) => {
+  sc.prompt = async ({ sessionId, requestId }) => {
+    await ctx.emit('agent/inbox/claimed', { agent: ctx.agents.get(sessionId), message: { source: { kind: 'user', rpcId: requestId } } })
     await ctx.emit('session/event', { id: sessionId }, {
       type: 'turn/end',
       data: { reason: { kind: 'error', error: { code: 'RATE_LIMIT', message: 'Upstream 429 quota exceeded' } } },
@@ -258,7 +263,8 @@ test('rich DSH 0.3.0-rc.3 events: text_delta, thinking_delta/thinking, assistant
   assert.deepEqual(errEvents.at(-1), { type: 'error', code: 'model_error', message: 'Upstream 429 quota exceeded', dsh_created_at: createdAt })
 
   // Verify multiple reasoning blocks in one attempt deduplicate by block index, AND flushing pendingAnswer on hasToolCalls clears answer.
-  sc.prompt = async ({ sessionId }) => {
+  sc.prompt = async ({ sessionId, requestId }) => {
+    await ctx.emit('agent/inbox/claimed', { agent: ctx.agents.get(sessionId), message: { source: { kind: 'user', rpcId: requestId } } })
     const agent = ctx.agents.get(sessionId)
     await ctx.emit('agent/assistant-stream', { agent, frame: { type: 'start', attemptId: 'att-multi', revision: 1, turn: 2, step: 1 } })
     // Index 0 streams via reasoning-delta; index 2 is NOT streamed and arrives in assistant/message.
@@ -310,7 +316,7 @@ test('rich DSH 0.3.0-rc.3 events: text_delta, thinking_delta/thinking, assistant
   assert.deepEqual(multiEvents.at(-1), { type: 'done', message: '', dsh_created_at: createdAt })
 })
 
-test('idle_timeout_seconds resets on DSH activity, pauses during host approval, expires on silence, and emits periodic heartbeats', { timeout: 6000 }, async (t) => {
+test('only the host hard cap applies; obsolete idle windows cannot cancel a turn', { timeout: 6000 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'cr-idle-hb-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const ctx = makeRichCtx(home)
@@ -323,8 +329,9 @@ test('idle_timeout_seconds resets on DSH activity, pauses during host approval, 
   const sid = 'cr_' + 'b'.repeat(32)
   const sc = ctx.services.get('sessionController')
 
-  // 1. Active streaming turn exceeds idle_timeout_seconds (0.09s) because activity resets idle timer, and emits heartbeats.
-  sc.prompt = async ({ sessionId }) => {
+  // 1. Active streaming turn exceeds idle_timeout_seconds (0.09s) without a second host idle clock, and emits heartbeats.
+  sc.prompt = async ({ sessionId, requestId }) => {
+    await ctx.emit('agent/inbox/claimed', { agent: ctx.agents.get(sessionId), message: { source: { kind: 'user', rpcId: requestId } } })
     const agent = ctx.agents.get(sessionId)
     agent.status = 'running'
     agent.whenIdle = async () => {
@@ -356,7 +363,8 @@ test('idle_timeout_seconds resets on DSH activity, pauses during host approval, 
   })
 
   // 2. Host approval pauses idle timer beyond idle_timeout_seconds.
-  sc.prompt = async ({ sessionId }) => {
+  sc.prompt = async ({ sessionId, requestId }) => {
+    await ctx.emit('agent/inbox/claimed', { agent: ctx.agents.get(sessionId), message: { source: { kind: 'user', rpcId: requestId } } })
     const agent = ctx.agents.get(sessionId)
     agent.status = 'running'
     agent.whenIdle = async () => {
@@ -379,9 +387,10 @@ test('idle_timeout_seconds resets on DSH activity, pauses during host approval, 
     dsh_created_at: ctx.agents.get(sid).session.header.createdAt,
   })
 
-  // 3. Pure silence exceeds idle_timeout_seconds -> cancels with TURN_TIMEOUT_CANCEL and emits turn_timeout.
+  // 3. Pure silence exceeds timeout_seconds -> cancels with TURN_TIMEOUT_CANCEL and emits turn_timeout.
   const causes = []
-  sc.prompt = async ({ sessionId }) => {
+  sc.prompt = async ({ sessionId, requestId }) => {
+    await ctx.emit('agent/inbox/claimed', { agent: ctx.agents.get(sessionId), message: { source: { kind: 'user', rpcId: requestId } } })
     const agent = ctx.agents.get(sessionId)
     agent.status = 'running'
     const idle = Promise.withResolvers()
@@ -391,7 +400,7 @@ test('idle_timeout_seconds resets on DSH activity, pauses during host approval, 
   }
   const timeoutEvents = []
   await handlers.runTurn(
-    { session_id: sid, turn_id: 'idle-expire', message: 'silent', idle_timeout_seconds: 0.06, timeout_seconds: 5 },
+    { session_id: sid, turn_id: 'idle-expire', message: 'silent', idle_timeout_seconds: 0.06, timeout_seconds: 0.15 },
     (ev) => timeoutEvents.push(ev),
   )
   assert.deepEqual(causes, [TURN_TIMEOUT_CANCEL])
@@ -438,7 +447,8 @@ test('graceTimer exit emits question_resolved before terminal error; /compact ca
   const neverIdle = Promise.withResolvers()
   t.after(() => neverIdle.resolve())
   let pendingAskPromise
-  sc.prompt = async ({ sessionId }) => {
+  sc.prompt = async ({ sessionId, requestId }) => {
+    await ctx.emit('agent/inbox/claimed', { agent: ctx.agents.get(sessionId), message: { source: { kind: 'user', rpcId: requestId } } })
     const agent = ctx.agents.get(sessionId)
     agent.status = 'running'
     // Keep whenIdle hung even after cancel so graceTimer fires.
@@ -535,12 +545,12 @@ test('BridgeSessions dynamically injects hello_ack system_prompt and skills with
   sessions.remember(agent)
   await sessions.restore(agent)
 
-  // Offline fallback: non-conflicting minimal context (does NOT forbid ask_user_question) + bundled skills.
+  // Offline fallback: non-conflicting minimal context (does NOT forbid ask_user_question) with no offline skill copies.
   const fallbackEntry = agent.contexts.get('colabreel:studio')
   assert.equal(fallbackEntry.text, FALLBACK_STUDIO_CONTEXT)
   assert.equal(fallbackEntry.interpolate, false)
   assert.doesNotMatch(fallbackEntry.text, /在聊天回复中直接提问/)
-  assert.deepEqual([...agent.skills.keys()].sort(), ['h3-prompt-writing', 'image-prompt-writing'])
+  assert.equal(agent.skills.size, 0)
 
   // Server pushes authoritative system_prompt (containing {{vars.x}}) + skills via hello_ack.
   const remotePrompt = '权威静态系统提示词，支持 {{vars.style}} 占位符与 ask_user_question。'
@@ -555,15 +565,14 @@ test('BridgeSessions dynamically injects hello_ack system_prompt and skills with
   const updatedEntry = agent.contexts.get('colabreel:studio')
   assert.equal(updatedEntry.text, remotePrompt)
   assert.equal(updatedEntry.interpolate, false)
-  assert.equal(agent.skills.has('colabreel-workbench'), true)
-  assert.equal(agent.skills.get('colabreel-workbench').source, 'colabreel')
+  assert.equal(agent.skills.has('colabreel-workbench'), false)
   assert.equal(agent.skills.get('h3-prompt-writing').content, 'Remote H3 rules.')
-  assert.equal(agent.skills.has('image-prompt-writing'), true, 'unoverridden bundled skills remain available')
+  assert.equal(agent.skills.has('image-prompt-writing'), false, 'only advertised skills are registered')
   assert.equal(agent.skills.has('Invalid_Skill_Name'), false, 'non-kebab-case skill names must be rejected per DSH contract')
 
   // Reconnecting to an older server without system_prompt/skills cleanly restores fallback.
   assert.equal(bus.setRemoteBundle({ tools: null, systemPrompt: null, skills: null }), true)
   await sessions.refreshTools()
   assert.equal(agent.contexts.get('colabreel:studio').text, FALLBACK_STUDIO_CONTEXT)
-  assert.deepEqual([...agent.skills.keys()].sort(), ['h3-prompt-writing', 'image-prompt-writing'])
+  assert.equal(agent.skills.size, 0)
 })
