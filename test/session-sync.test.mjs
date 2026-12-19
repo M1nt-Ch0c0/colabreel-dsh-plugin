@@ -626,13 +626,41 @@ test('2. sync_session O(1) fast path, since_seq: 0 safety, strict live cut readE
   agent.setIdle()
 
   // since_seq: 0 (falsy!) must pass fromSeq = 1, NOT 0!
+  // Because command c0 started at seq 0 and ended at seq 1, syncSession detects needsEarlierContext on seq 1
+  // and falls back once to [0, 6) with minEndSeq = 1 so c0 is recovered instead of silently dropped!
   ctx.readEventsCalls.length = 0
-  const fromZero = await handlers.syncSession({ session_id: sid, since_seq: 0, expected_created_at: createdAt })
-  assert.equal(fromZero.ok, true)
-  assert.deepEqual(ctx.readEventsCalls, [{ sessionId: sid, fromSeq: 1, toSeqExclusive: 6 }])
-  assert.equal(fromZero.data.turns.length, 1, 'command at seq 0..1 skipped since start was at 0; turn 2..5 returned')
-  assert.equal(fromZero.data.turns[0].dsh_start_seq, 2)
-  assert.equal(fromZero.data.cursor, 5)
+  const fromZeroStraddle = await handlers.syncSession({ session_id: sid, since_seq: 0, expected_created_at: createdAt })
+  assert.equal(fromZeroStraddle.ok, true)
+  assert.deepEqual(ctx.readEventsCalls, [
+    { sessionId: sid, fromSeq: 1, toSeqExclusive: 6 },
+    { sessionId: sid, fromSeq: 0, toSeqExclusive: 6 },
+  ])
+  assert.equal(fromZeroStraddle.data.turns.length, 2, 'straddling command c0 (0..1) and turn 1 (2..5) must both be returned')
+  assert.equal(fromZeroStraddle.data.turns[0].dsh_start_seq, 0)
+  assert.equal(fromZeroStraddle.data.turns[0].dsh_end_seq, 1)
+  assert.equal(fromZeroStraddle.data.turns[1].dsh_start_seq, 2)
+  assert.equal(fromZeroStraddle.data.cursor, 5)
+  assert.equal(fromZeroStraddle.data.skipped_turns, 0)
+
+  // Non-straddling since_seq: 0 (seq 0 is standalone housekeeping) performs ONLY 1 read starting at fromSeq = 1!
+  const sidZeroClean = 'as_' + '9'.repeat(32)
+  const cleanZeroAgent = ctx.newAgent(sidZeroClean, {
+    createdAt,
+    events: [
+      { type: 'session/title', seq: 0, data: { title: 'init' } },
+      { type: 'turn/start', seq: 1, data: { turn: 1 } },
+      { type: 'user/message', seq: 2, surfaceOp: 'append', data: { role: 'user', content: 'after zero', source: { kind: 'user' } } },
+      { type: 'assistant/message', seq: 3, surfaceOp: 'append', data: { turn: 1, step: 1, message: { content: 'ok' } } },
+      { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } },
+    ],
+  })
+  handlers.sessions.remember(cleanZeroAgent)
+  ctx.readEventsCalls.length = 0
+  const fromZeroClean = await handlers.syncSession({ session_id: sidZeroClean, since_seq: 0, expected_created_at: createdAt })
+  assert.deepEqual(ctx.readEventsCalls, [{ sessionId: sidZeroClean, fromSeq: 1, toSeqExclusive: 5 }])
+  assert.equal(fromZeroClean.data.turns.length, 1)
+  assert.equal(fromZeroClean.data.turns[0].dsh_start_seq, 1)
+  assert.equal(fromZeroClean.data.cursor, 4)
 
   // Strict live cut: append new events to live session AFTER obs.cursor was frozen!
   // Simulate live readonlyView advancing past obs.cursor = 5 before readEvents runs.
@@ -1018,6 +1046,20 @@ test('6. epoch_reset on createdAt mismatch and since_seq > log_cursor', { timeou
   assert.equal(r2.data.epoch_reset, true)
   assert.equal(r2.data.cursor, 3)
   assert.equal(r2.data.turns.length, 1)
+
+  // C. Same createdAt + since_seq > log_cursor (e.g. unflushed crash / log shrinkage) MUST also trigger epoch_reset!
+  const r3 = await handlers.syncSession({
+    session_id: sid,
+    since_seq: 50,
+    expected_created_at: newCreatedAt,
+  })
+  assert.equal(r3.ok, true)
+  assert.equal(r3.data.status, 'synced')
+  assert.equal(r3.data.epoch_reset, true)
+  assert.equal(r3.data.dsh_created_at, newCreatedAt)
+  assert.equal(r3.data.cursor, 3)
+  assert.equal(r3.data.turns.length, 1)
+  assert.equal(r3.data.turns[0].answer, 'fresh reply')
 })
 
 test('7. Truncation (max_turns <= 60 + skipped_turns), 512 KiB aggregate byte cap, and per-turn field caps', () => {
@@ -1134,10 +1176,19 @@ test('8. Studio prompt wrapper stripping (modern, legacy skill_content, prior JS
   const rModern = stripStudioPromptWrapper(modernWrapped, { kind: 'user', rpcId: 'a'.repeat(32) })
   assert.deepEqual(rModern, { text: '把第二个镜头改成特写', command: null, isStudio: true })
 
-  // 2. Legacy <skill_content name="colabreel-workbench">...</skill_content>\n\n
+  // 2. Legacy <skill_content name="colabreel-workbench">...</skill_content>\n\n (both double-\n and single-\n!)
   const legacyWrapped = '[当前界面上下文] 工作区=workflow，运行=run_old\n\n<skill_content name="colabreel-workbench">\n# Skill\n\nSection with blank lines\n</skill_content>\n\n重新润色分镜 3'
   const rLegacy = stripStudioPromptWrapper(legacyWrapped, { kind: 'user' })
   assert.deepEqual(rLegacy, { text: '重新润色分镜 3', command: null, isStudio: true })
+
+  const legacySingleNl = '[当前界面上下文] 工作区=workflow\n<skill_content name="colabreel-workbench">\n# Skill\n</skill_content>\n单换行旧格式请求'
+  const rLegacySingleNl = stripStudioPromptWrapper(legacySingleNl, { kind: 'user' })
+  assert.deepEqual(rLegacySingleNl, { text: '单换行旧格式请求', command: null, isStudio: true })
+
+  // 2b. Bare prior history wrapper without context_note or Studio rpcId
+  const barePrior = '本编辑器先前的对话记录：\n[{"user":"u1","answer":"a1"}]\n用户当前请求：\n继续完善第 4 镜头'
+  const rBarePrior = stripStudioPromptWrapper(barePrior, { kind: 'user' })
+  assert.deepEqual(rBarePrior, { text: '继续完善第 4 镜头', command: null, isStudio: true })
 
   // 3. Skill command with args + skill body + resourceBase path
   const skillWithArgs = '[当前界面上下文] 工作区=composer\n\n# H3 Writing\n\nRules...\n\n技能资源目录：/abs/skills/h3\n\n请使用技能 h3-prompt-writing 处理以下请求：\n赛博朋克雨夜镜头'
@@ -1177,7 +1228,7 @@ test('8. Studio prompt wrapper stripping (modern, legacy skill_content, prior JS
   assert.equal(cDesktop.user, '请使用技能 h3-prompt-writing 处理以下请求：\n普通桌面用户输入')
   assert.equal(cDesktop.command, undefined)
 
-  // 7. studio_* tools included in projected turn WITHOUT raw args, raw tool/result blobs, or base64 images!
+  // 7. studio_* tools included in projected turn WITHOUT raw args, raw tool/result blobs, or base64 images (including embedded data URIs)!
   const fakeBase64 = 'data:image/png;base64,' + 'A'.repeat(2000)
   const toolEvents = [
     { type: 'turn/start', seq: 0, data: { turn: 1 } },
@@ -1240,8 +1291,47 @@ test('8. Studio prompt wrapper stripping (modern, legacy skill_content, prior JS
         },
       },
     },
-    { type: 'assistant/message', seq: 6, surfaceOp: 'append', data: { turn: 1, step: 2, message: { content: '已更新。' } } },
-    { type: 'turn/end', seq: 7, data: { turn: 1, reason: { kind: 'completed' } } },
+    {
+      type: 'tool/call',
+      seq: 6,
+      data: { turn: 1, step: 1, callId: 'st-3', name: 'studio_read_media', arguments: {} },
+    },
+    {
+      type: 'tool/result',
+      seq: 7,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          toolCallId: 'st-3',
+          isError: false,
+          content: [{ type: 'text', text: JSON.stringify({ preview: fakeBase64, ok: true }) }],
+        },
+      },
+    },
+    {
+      type: 'tool/call',
+      seq: 8,
+      data: { turn: 1, step: 1, callId: 'st-4', name: 'studio_edit_media', arguments: {} },
+    },
+    {
+      type: 'tool/result',
+      seq: 9,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          toolCallId: 'st-4',
+          isError: true,
+          content: [{ type: 'text', text: `Failed frame ${fakeBase64}` }],
+        },
+        error: { message: `Decode failed for ${fakeBase64}` },
+      },
+    },
+    { type: 'assistant/message', seq: 10, surfaceOp: 'append', data: { turn: 1, step: 2, message: { content: '已更新。' } } },
+    { type: 'turn/end', seq: 11, data: { turn: 1, reason: { kind: 'completed' } } },
   ]
   const proj = projectEventsToTurns(toolEvents, { header: { createdAt: 1000 } })
   const turn = proj.turns[0]
@@ -1250,16 +1340,21 @@ test('8. Studio prompt wrapper stripping (modern, legacy skill_content, prior JS
   assert.deepEqual(turn.tools, [
     { name: 'studio_edit_workflow', op: 'replace_steps', ok: true },
     { name: 'studio_rewrite_prompt', ok: true },
+    { name: 'studio_read_media', ok: true },
+    { name: 'studio_edit_media', ok: false },
   ])
   const serialized = JSON.stringify(turn)
   assert.equal(serialized.includes('sk-live-secret'), false)
   assert.equal(serialized.includes('HUGE_RAW_BLOB'), false)
   assert.equal(serialized.includes('RAW_BASE64_IMAGE_SHOULD_NOT_APPEAR'), false)
   assert.equal(serialized.includes('data:image/png;base64'), false)
+  assert.equal(serialized.includes('A'.repeat(40)), false, 'embedded base64 payload must be scrubbed from JSON summary and error')
   const st1Block = turn.blocks.find((b) => b.type === 'tool' && b.call_id === 'st-1')
   assert.equal(st1Block.op, 'replace_steps')
   assert.equal(st1Block.summary, 'Updated 2 shots')
   assert.equal('args' in st1Block, false)
+  const st4Block = turn.blocks.find((b) => b.type === 'tool' && b.call_id === 'st-4')
+  assert.equal(st4Block.error, 'Decode failed for [image]')
 })
 
 test('9. Ownership enforcement (403 on foreign DSH sessions, legacy colabreel preset allowed) and end-to-end WebSocket op: sync_session', { timeout: 6000 }, async (t) => {
@@ -1383,3 +1478,168 @@ test('9. Ownership enforcement (403 on foreign DSH sessions, legacy colabreel pr
   // Every observation disposed
   assert.ok(ctx.disposedObservations.every((item) => item.disposed === true))
 })
+
+test('10. Straddling /goal 0ms race (completed + live open), minEndSeq skipped_turns accuracy, and session/end-seed openTurn cleanup', { timeout: 6000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'cr-sync-straddle-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const ctx = makeSyncTestCtx(home)
+  const handlers = createHandlers(ctx, { heartbeatIntervalMs: 0 })
+  t.after(() => handlers.dispose())
+
+  const sid = 'as_' + 'f'.repeat(32)
+  const createdAt = 1766100600000
+
+  // Exact /goal 0ms race from test/session-observer.test.mjs:189-208:
+  // seq 0: command/run (/goal)
+  // seq 1: turn/start (Goal Round 1)
+  // seq 2: command/done (/goal) -> ColabReel commits last_dsh_seq = 2, then WS drops!
+  // seq 3..8: Goal Round 1 still running live (NO turn/end yet)
+  const raceLog = [
+    { type: 'command/run', seq: 0, time: 1000, data: { commandId: 'cmd-g0', name: 'goal', args: ' 赛博雨夜' } },
+    { type: 'turn/start', seq: 1, time: 1001, data: { turn: 1 } },
+    { type: 'command/done', seq: 2, time: 1002, data: { commandId: 'cmd-g0', kind: 'success', text: 'Goal created' } },
+    { type: 'step/start', seq: 3, time: 1003, data: { turn: 1, step: 1 } },
+    { type: 'user/message', seq: 4, time: 1004, surfaceOp: 'append', data: { role: 'user', content: '<goal_round/>', source: { kind: 'goal', goalId: 'g0', round: 1 } } },
+    {
+      type: 'assistant/message',
+      seq: 5,
+      time: 1005,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          source: { kind: 'model', model: 'deepseek-reasoner' },
+          content: [
+            { type: 'text', text: '正在创建分镜…' },
+            { type: 'tool-call', id: 'tc-r1', name: 'studio_edit_workflow', arguments: '{"op":"patch"}' },
+          ],
+        },
+      },
+    },
+    { type: 'tool/call', seq: 6, time: 1006, data: { turn: 1, step: 1, callId: 'tc-r1', name: 'studio_edit_workflow', arguments: '{"op":"patch"}' } },
+    {
+      type: 'tool/result',
+      seq: 7,
+      time: 1007,
+      surfaceOp: 'append',
+      data: {
+        turn: 1,
+        step: 1,
+        message: { toolCallId: 'tc-r1', isError: false, content: [{ type: 'text', text: JSON.stringify({ summary: '已写入 3 镜头' }) }] },
+      },
+    },
+    { type: 'assistant/message', seq: 8, time: 1008, surfaceOp: 'append', data: { turn: 1, step: 2, message: { content: '第 1 轮完成中…' } } },
+  ]
+  const agent = ctx.newAgent(sid, { createdAt, events: raceLog })
+  handlers.sessions.remember(agent)
+
+  // Case (b): Sync while straddling Round 1 (started at seq 1 < fromSeq 3) is STILL OPEN LIVE at logCursor=8!
+  // Must detect needsEarlierContext, fall back once to [0, 9), keep cursor at since_seq=2 (NOT 8 and NOT -1!),
+  // report in_progress: true and active_turn_start_seq: 1, and NOT re-emit /goal (0..2).
+  ctx.readEventsCalls.length = 0
+  const liveSync = await handlers.syncSession({ session_id: sid, since_seq: 2, expected_created_at: createdAt })
+  assert.equal(liveSync.ok, true)
+  assert.deepEqual(ctx.readEventsCalls, [
+    { sessionId: sid, fromSeq: 3, toSeqExclusive: 9 },
+    { sessionId: sid, fromSeq: 0, toSeqExclusive: 9 },
+  ])
+  assert.equal(liveSync.data.status, 'synced')
+  assert.equal(liveSync.data.turns.length, 0)
+  assert.equal(liveSync.data.cursor, 2, 'cursor must stay at since_seq=2 and NEVER advance into mid-turn seq 3..8')
+  assert.equal(liveSync.data.log_cursor, 8)
+  assert.equal(liveSync.data.in_progress, true)
+  assert.equal(liveSync.data.active_turn_start_seq, 1)
+  assert.equal(liveSync.data.skipped_turns, 0)
+  assert.equal(liveSync.data.truncated, false)
+
+  // Case (a): Round 1 commits turn/end at seq 14 -> next sync with since_seq=2 MUST recover complete Round 1 (1..14)
+  // WITHOUT duplicating /goal (0..2) and with exact skipped_turns === 0!
+  raceLog.push(
+    { type: 'step/end', seq: 9, time: 1009, data: { turn: 1, step: 2 } },
+    { type: 'session/title', seq: 10, time: 1010, data: { title: '赛博雨夜' } },
+    { type: 'step/start', seq: 11, time: 1011, data: { turn: 1, step: 3 } },
+    { type: 'assistant/message', seq: 12, time: 1012, surfaceOp: 'append', data: { turn: 1, step: 3, message: { content: '第 1 轮已全部完成。' } } },
+    { type: 'step/end', seq: 13, time: 1013, data: { turn: 1, step: 3 } },
+    { type: 'turn/end', seq: 14, time: 1014, data: { turn: 1, reason: { kind: 'completed' } } },
+  )
+  ctx.readEventsCalls.length = 0
+  const doneSync = await handlers.syncSession({ session_id: sid, since_seq: 2, expected_created_at: createdAt })
+  assert.equal(doneSync.ok, true)
+  assert.deepEqual(ctx.readEventsCalls, [
+    { sessionId: sid, fromSeq: 3, toSeqExclusive: 15 },
+    { sessionId: sid, fromSeq: 0, toSeqExclusive: 15 },
+  ])
+  assert.equal(doneSync.data.status, 'synced')
+  assert.equal(doneSync.data.cursor, 14)
+  assert.equal(doneSync.data.log_cursor, 14)
+  assert.equal(doneSync.data.in_progress, false)
+  assert.equal(doneSync.data.active_turn_start_seq, null)
+  assert.equal(doneSync.data.skipped_turns, 0)
+  assert.equal(doneSync.data.truncated, false)
+  assert.equal(doneSync.data.turns.length, 1, 'must recover Round 1 without duplicating already-synced /goal command')
+  assert.equal(doneSync.data.turns[0].kind, 'turn')
+  assert.equal(doneSync.data.turns[0].origin, 'goal')
+  assert.equal(doneSync.data.turns[0].dsh_start_seq, 1)
+  assert.equal(doneSync.data.turns[0].dsh_end_seq, 14)
+  assert.equal(doneSync.data.turns[0].dsh_turn, 1)
+  assert.equal(doneSync.data.turns[0].answer, '第 1 轮已全部完成。')
+  assert.deepEqual(doneSync.data.turns[0].tools, [{ name: 'studio_edit_workflow', op: 'patch', ok: true }])
+
+  // Case (c): Exact skipped_turns when minEndSeq filters out already-synced earlier spans alongside > max_turns new turns!
+  const manyLog = [
+    // 5 already-synced turns (endSeq <= 19)
+    ...Array.from({ length: 5 }, (_, idx) => {
+      const base = idx * 4
+      return [
+        { type: 'turn/start', seq: base, data: { turn: idx + 1 } },
+        { type: 'user/message', seq: base + 1, surfaceOp: 'append', data: { role: 'user', content: `old-${idx + 1}`, source: { kind: 'user' } } },
+        { type: 'assistant/message', seq: base + 2, surfaceOp: 'append', data: { turn: idx + 1, step: 1, message: { content: `oldA-${idx + 1}` } } },
+        { type: 'turn/end', seq: base + 3, data: { turn: idx + 1, reason: { kind: 'completed' } } },
+      ]
+    }).flat(),
+    // Straddling command + turn 6 (command ends at 22, turn 6 starts at 21 and ends at 25)
+    { type: 'command/run', seq: 20, data: { commandId: 'c-old', name: 'goal', args: 'x' } },
+    { type: 'turn/start', seq: 21, data: { turn: 6 } },
+    { type: 'command/done', seq: 22, data: { commandId: 'c-old', kind: 'success', text: 'ok' } },
+    { type: 'user/message', seq: 23, surfaceOp: 'append', data: { role: 'user', content: 'new-1', source: { kind: 'goal' } } },
+    { type: 'assistant/message', seq: 24, surfaceOp: 'append', data: { turn: 6, step: 1, message: { content: 'newA-1' } } },
+    { type: 'turn/end', seq: 25, data: { turn: 6, reason: { kind: 'completed' } } },
+    // 4 more new turns (total 5 new turns with endSeq >= 23)
+    ...Array.from({ length: 4 }, (_, idx) => {
+      const base = 26 + idx * 4
+      return [
+        { type: 'turn/start', seq: base, data: { turn: 7 + idx } },
+        { type: 'user/message', seq: base + 1, surfaceOp: 'append', data: { role: 'user', content: `new-${idx + 2}`, source: { kind: 'user' } } },
+        { type: 'assistant/message', seq: base + 2, surfaceOp: 'append', data: { turn: 7 + idx, step: 1, message: { content: `newA-${idx + 2}` } } },
+        { type: 'turn/end', seq: base + 3, data: { turn: 7 + idx, reason: { kind: 'completed' } } },
+      ]
+    }).flat(),
+  ]
+  const sidMany = 'as_' + '8'.repeat(32)
+  const manyAgent = ctx.newAgent(sidMany, { createdAt, events: manyLog })
+  handlers.sessions.remember(manyAgent)
+  const max3 = await handlers.syncSession({ session_id: sidMany, since_seq: 22, expected_created_at: createdAt, max_turns: 3 })
+  assert.equal(max3.data.turns.length, 3)
+  assert.equal(max3.data.skipped_turns, 2, 'skipped_turns must count ONLY the 2 unsynced turns dropped by max_turns=3, NOT the 6 earlier already-synced spans')
+  assert.equal(max3.data.truncated, true)
+  assert.equal(max3.data.turns[0].answer, 'newA-3')
+  assert.equal(max3.data.turns[2].answer, 'newA-5')
+
+  // Case (d): Malformed unclosed turn/start before session/end-seed must be cleared so hasOpenLogUnit never wedges!
+  const endSeedEvents = [
+    { type: 'turn/start', seq: 0, data: { turn: 1 } },
+    { type: 'user/message', seq: 1, surfaceOp: 'append', data: { role: 'user', content: 'orphan', source: { kind: 'user' } } },
+    { type: 'session/end-seed', seq: 2, data: {} },
+    { type: 'turn/start', seq: 3, data: { turn: 2 } },
+    { type: 'user/message', seq: 4, surfaceOp: 'append', data: { role: 'user', content: 'after seed', source: { kind: 'user' } } },
+    { type: 'assistant/message', seq: 5, surfaceOp: 'append', data: { turn: 2, step: 1, message: { content: 'recovered' } } },
+    { type: 'turn/end', seq: 6, data: { turn: 2, reason: { kind: 'completed' } } },
+  ]
+  const seedRes = projectEventsToTurns(endSeedEvents, { header: { createdAt }, isLive: true })
+  assert.equal(seedRes.hasOpenLogUnit, false)
+  assert.equal(seedRes.cursor, 6)
+  assert.equal(seedRes.turns.length, 1)
+  assert.equal(seedRes.turns[0].answer, 'recovered')
+})
+
